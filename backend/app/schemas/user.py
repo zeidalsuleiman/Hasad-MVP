@@ -55,7 +55,6 @@ class TokenResponse(BaseModel):
     requires_2fa: bool = False
 
 
-# Registration now always requires email verification
 class RegisterResponse(BaseModel):
     requires_verification: bool = True
     email: str

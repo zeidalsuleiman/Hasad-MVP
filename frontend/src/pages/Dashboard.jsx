@@ -40,8 +40,14 @@ const IconRain = () => (
 );
 
 // ─── Crop display constants ───────────────────────────────────────────────────
-const CROP_LABELS  = { WHEAT: "Wheat", TOMATO: "Tomato", POTATO: "Potato", OLIVE: "Olive", MAIZE: "Maize" };
+const CROP_LABELS  = { TOMATO: "Tomato", OLIVE: "Olive", MEDJOOL_DATE: "Medjool Date", CITRUS: "Citrus", CUCUMBER: "Cucumber", EGGPLANT: "Eggplant" };
 const STAGE_LABELS = { INITIAL: "Initial", DEVELOPMENT: "Development", MID: "Mid-season", LATE: "Late" };
+
+// Maps backend tool names → user-facing badge labels
+const TOOL_BADGE_ICONS = {
+  "Checked Sensor Data": "📡",
+  "Ran ML Model":        "🧠",
+};
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 export default function Dashboard() {
@@ -254,15 +260,31 @@ export default function Dashboard() {
     setInput("");
     setSending(true);
     setChatErr("");
-    const optimistic = { id: "__opt__", role: "user", content: text, created_at: new Date().toISOString() };
-    setMessages(prev => [...prev, optimistic]);
+
+    // Show user bubble immediately + thinking indicator
+    const userBubble = { id: "__opt__", role: "user", content: text, created_at: new Date().toISOString() };
+    setMessages(prev => [...prev, userBubble, { id: "__thinking__", role: "thinking" }]);
+
     try {
-      const res = await api.sendChatMessage(activeSession.id, selectedFarm.id, text);
-      setMessages(prev => [
-        ...prev.filter(m => m.id !== "__opt__"),
-        res.user_message,
-        res.assistant_message,
-      ]);
+      const res = await api.agentChat(selectedFarm.id, text);
+
+      const agentBubble = {
+        id: "agent_" + Date.now(),
+        role: "assistant",
+        content: res.output,
+        tools_used: res.tools_used || [],
+        created_at: new Date().toISOString(),
+      };
+
+      setMessages(prev => {
+        const withoutThinking = prev.filter(m => m.id !== "__thinking__");
+        // Settle the optimistic user message id
+        const settled = withoutThinking.map(m =>
+          m.id === "__opt__" ? { ...m, id: "user_" + Date.now() } : m
+        );
+        return [...settled, agentBubble];
+      });
+
       setSessions(prev => prev.map(s =>
         s.id === activeSession.id
           ? { ...s, title: s.title || text.slice(0, 60), updated_at: new Date().toISOString() }
@@ -270,7 +292,7 @@ export default function Dashboard() {
       ));
     } catch (err) {
       setChatErr(err.message);
-      setMessages(prev => prev.filter(m => m.id !== "__opt__"));
+      setMessages(prev => prev.filter(m => m.id !== "__opt__" && m.id !== "__thinking__"));
     } finally { setSending(false); }
   }
 
@@ -468,11 +490,11 @@ export default function Dashboard() {
                 <div style={S.chatCardHead}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <IconBot size={14} />
-                    <span>AI Assistant — <strong>{selectedFarm?.name}</strong></span>
+                    <span>AI Agent — <strong>{selectedFarm?.name}</strong></span>
                   </div>
                 </div>
 
-                <div style={S.messages}>
+                <div style={S.messages} className="chat-messages-scroll">
                   {!activeSession ? (
                     <div style={S.chatEmpty}>
                       <div style={{ opacity: 0.2, marginBottom: 16 }}><IconBot size={48} /></div>
@@ -503,24 +525,56 @@ export default function Dashboard() {
                       </div>
                     </div>
                   ) : (
-                    messages.map((msg, i) => (
-                      <div key={msg.id || i} style={msg.role === "user" ? S.userMsg : S.botMsg}>
-                        <div style={S.msgRole}>{msg.role === "user" ? "You" : "HASAD AI"}</div>
-                        <div style={S.msgText}>{msg.content}</div>
-                        {msg.role === "assistant" && msg.citations_json?.sources?.length > 0 && (
-                          <div style={S.sources}>
-                            {msg.citations_json.sources.map(src => (
-                              <span key={src} style={S.sourceTag}>{src}</span>
-                            ))}
+                    messages.map((msg, i) => {
+                      // ── Thinking bubble ───────────────────────────────────
+                      if (msg.role === "thinking") {
+                        return (
+                          <div key="__thinking__" style={S.botMsg}>
+                            <div style={S.msgRole}>HASAD Agent</div>
+                            <div style={S.thinkingRow}>
+                              <span style={{ ...S.thinkingDot, animationDelay: "0ms" }} />
+                              <span style={{ ...S.thinkingDot, animationDelay: "180ms" }} />
+                              <span style={{ ...S.thinkingDot, animationDelay: "360ms" }} />
+                              <span style={S.thinkingLabel}>Thinking…</span>
+                            </div>
                           </div>
-                        )}
-                        {msg.created_at && (
-                          <div style={msg.role === "user" ? S.msgTimeUser : S.msgTime}>
-                            {fmtTime(new Date(msg.created_at).getTime())}
-                          </div>
-                        )}
-                      </div>
-                    ))
+                        );
+                      }
+
+                      // ── Normal message ────────────────────────────────────
+                      return (
+                        <div key={msg.id || i} style={msg.role === "user" ? S.userMsg : S.botMsg}>
+                          <div style={S.msgRole}>{msg.role === "user" ? "You" : "HASAD Agent"}</div>
+                          <div style={S.msgText}>{msg.content}</div>
+
+                          {/* Tool-use badges */}
+                          {msg.role === "assistant" && msg.tools_used?.length > 0 && (
+                            <div style={S.toolBadges}>
+                              {msg.tools_used.map(label => (
+                                <span key={label} style={S.toolBadge}>
+                                  {TOOL_BADGE_ICONS[label] || "🔧"} {label}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Legacy source tags (kept for backwards compat) */}
+                          {msg.role === "assistant" && msg.citations_json?.sources?.length > 0 && (
+                            <div style={S.sources}>
+                              {msg.citations_json.sources.map(src => (
+                                <span key={src} style={S.sourceTag}>{src}</span>
+                              ))}
+                            </div>
+                          )}
+
+                          {msg.created_at && (
+                            <div style={msg.role === "user" ? S.msgTimeUser : S.msgTime}>
+                              {fmtTime(new Date(msg.created_at).getTime())}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                   <div ref={messagesEndRef} />
                 </div>
@@ -722,7 +776,7 @@ const S = {
   chatMain:     { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" },
   chatCardHead: { padding: "10px 16px", borderBottom: "1px solid rgba(0,0,0,0.06)", background: "#F0FDF4", fontSize: 12, fontWeight: 600, color: "#0F766E", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 },
 
-  messages:      { flex: 1, minHeight: 0, overflowY: "auto", padding: "16px 20px", display: "flex", flexDirection: "column", gap: 16 },
+  messages:      { flex: 1, minHeight: 0, maxHeight: "60vh", overflowY: "auto", padding: "16px 20px", display: "flex", flexDirection: "column", gap: 16 },
   chatEmpty: { margin: "auto", textAlign: "center", maxWidth: 420, padding: "32px 0" },
   chips:     { display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" },
   chip:      { padding: "7px 14px", borderRadius: 20, border: "1px solid rgba(0,0,0,0.1)", background: "white", cursor: "pointer", fontSize: 12, fontWeight: 600, color: "#0F172A" },
@@ -735,6 +789,15 @@ const S = {
   msgTimeUser: { fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 5, textAlign: "right" },
   sources:   { display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" },
   sourceTag: { padding: "3px 9px", borderRadius: 10, background: "#F1F5F9", border: "1px solid rgba(0,0,0,0.07)", fontSize: 11, fontWeight: 700, color: "#334155" },
+
+  // Thinking bubble
+  thinkingRow:   { display: "flex", alignItems: "center", gap: 6, padding: "6px 0" },
+  thinkingDot:   { display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: "#0F766E", animation: "thinking-bounce 1.4s ease-in-out infinite" },
+  thinkingLabel: { fontSize: 12, color: "rgba(0,0,0,0.4)", fontWeight: 600, marginLeft: 4 },
+
+  // Tool-use badges shown below agent replies
+  toolBadges: { display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" },
+  toolBadge:  { display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 10px", borderRadius: 20, background: "#F0FDF4", border: "1px solid rgba(15,118,110,0.25)", fontSize: 11, fontWeight: 700, color: "#065F46" },
 
   chatErrBox: { margin: "0 16px 8px", padding: "10px 14px", background: "#FEF2F2", color: "#B91C1C", borderRadius: 8, fontSize: 13, fontWeight: 600, flexShrink: 0 },
 

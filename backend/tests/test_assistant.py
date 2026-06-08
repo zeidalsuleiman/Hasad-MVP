@@ -6,7 +6,7 @@ from unittest.mock import patch, MagicMock
 @pytest.fixture
 def mock_llm_response():
     """Mock LLM provider response for Phase 3 tests."""
-    return "Based on your farm's data, here's what I can tell you. Your Wheat crop in Mid-season stage looks healthy.", 42
+    return "Based on your farm's data, here's what I can tell you. Your Tomato crop in Mid-season stage looks healthy.", 42
 
 
 def test_chat_success_full_context(client, authenticated_user, test_farm, mock_irrigation_weather_response, mock_llm_response):
@@ -221,7 +221,7 @@ def test_chat_context_includes_crop(client, authenticated_user, test_farm, mock_
     """Test that response includes crop configuration in context."""
     # Create a crop
     crop_data = {
-        "crop_type": "Wheat",
+        "crop_type": "Tomato",
         "crop_stage": "Mid-season",
     }
     client.post(
@@ -244,7 +244,7 @@ def test_chat_context_includes_crop(client, authenticated_user, test_farm, mock_
                 "/api/v1/assistant/chat",
                 json={
                     "farm_id": test_farm["id"],
-                    "message": "Is my wheat crop healthy?",
+                    "message": "Is my tomato crop healthy?",
                 },
                 headers={"Authorization": f"Bearer {authenticated_user}"},
             )
@@ -253,7 +253,7 @@ def test_chat_context_includes_crop(client, authenticated_user, test_farm, mock_
 
     data = response.json()
     # Response should mention the crop in context
-    assert "Wheat" in data["assistant_response"] or "Mid-season" in data["assistant_response"]
+    assert "Tomato" in data["assistant_response"] or "Mid-season" in data["assistant_response"]
 
 
 @pytest.fixture

@@ -15,3 +15,11 @@ pytest-asyncio
 httpx
 groq
 pyotp
+scikit-learn
+joblib
+pandas
+numpy
+langchain
+langchain-core
+langchain-community
+langchain-groq

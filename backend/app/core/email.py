@@ -11,14 +11,14 @@ def send_email(to_email: str, subject: str, html_body: str) -> None:
     """
     Send an email via SMTP.
 
-    In DEBUG mode:
-      - The subject/recipient are always logged so OTPs are visible in backend logs.
-      - If SMTP is not configured or delivery fails, the error is logged and the
-        function returns normally (registration/reset can still complete).
+    SMTP-not-configured behaviour (smtp_host unset):
+      - DEBUG=True  → logs a warning and returns (dev convenience; no email sent).
+      - DEBUG=False → raises RuntimeError.
 
-    In production (DEBUG=False):
-      - Raises RuntimeError if SMTP is not configured.
-      - Raises smtplib.SMTPException on delivery failure.
+    Delivery failure behaviour (smtp_host is set but the send fails):
+      - Always logs the error at ERROR level and re-raises, regardless of DEBUG.
+        This ensures auth_service can roll back the user and return a useful HTTP
+        error rather than silently swallowing the failure.
     """
     if not settings.smtp_host:
         if settings.debug:
@@ -50,12 +50,13 @@ def send_email(to_email: str, subject: str, html_body: str) -> None:
             server.sendmail(settings.smtp_from, to_email, msg.as_string())
         logger.info("Email sent to %s: %s", to_email, subject)
     except Exception as exc:
-        if settings.debug:
-            logger.warning(
-                "[DEV] SMTP delivery failed (%s) — email suppressed. To=%s Subject=%s",
-                exc, to_email, subject,
-            )
-            return
+        # Always log and re-raise when SMTP is configured — a delivery failure
+        # must surface regardless of DEBUG mode so the caller can respond.
+        # (DEBUG only suppresses the "no smtp_host set" case above.)
+        logger.error(
+            "SMTP delivery failed: %s. To=%s Subject=%s",
+            exc, to_email, subject,
+        )
         raise
 
 

@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../contexts/AuthContext";
 import { PageHeader, BrandLogo, HBtn } from "../components/PageHeader";
+import LocationPicker from "../components/farms/LocationPicker";
 
 const SvgProps = { width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "#0F766E", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" };
 const IcoLocation   = () => <svg {...SvgProps}><path d="M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>;
@@ -12,10 +13,12 @@ const IcoIrrigation = () => <svg {...SvgProps}><path d="M12 2.69l5.66 5.66a8 8 0
 const IcoNotes      = () => <svg {...SvgProps}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>;
 const IcoCrop       = () => <svg {...SvgProps}><path d="M12 22V12"/><path d="M17 5A5 5 0 0 0 7 5c0 3 2 5.5 5 7 3-1.5 5-4 5-7z"/></svg>;
 
-const CROP_TYPES  = ["WHEAT", "TOMATO", "POTATO", "OLIVE", "MAIZE"];
+const CROP_TYPES  = ["TOMATO", "OLIVE", "MEDJOOL_DATE", "CITRUS", "CUCUMBER", "EGGPLANT"];
 const CROP_STAGES = ["INITIAL", "DEVELOPMENT", "MID", "LATE"];
 const STAGE_LABELS = { INITIAL: "Initial", DEVELOPMENT: "Development", MID: "Mid-season", LATE: "Late" };
-const CROP_LABELS  = { WHEAT: "Wheat", TOMATO: "Tomato", POTATO: "Potato", OLIVE: "Olive", MAIZE: "Maize" };
+const CROP_LABELS  = { TOMATO: "Tomato", OLIVE: "Olive", MEDJOOL_DATE: "Medjool Date", CITRUS: "Citrus", CUCUMBER: "Cucumber", EGGPLANT: "Eggplant" };
+const SOIL_OPTIONS        = ["Loam", "Clay", "Sandy", "Silty", "Peat", "Chalky"];
+const IRRIGATION_OPTIONS  = ["Drip", "Sprinkler", "Surface", "Sub-irrigation", "Manual"];
 
 export default function Farms() {
   const { logout } = useAuth();
@@ -36,7 +39,7 @@ export default function Farms() {
   const [cropModalFarm, setCropModalFarm] = useState(null); // farm object
   const [cropModalMode, setCropModalMode] = useState("create"); // "create" | "edit"
   const [cropFormData, setCropFormData] = useState({
-    crop_type: "WHEAT", crop_stage: "INITIAL",
+    crop_type: "TOMATO", crop_stage: "INITIAL",
     planting_date: "", root_depth_m: "", kc_value_override: "",
   });
   const [cropSaving, setCropSaving] = useState(false);
@@ -52,6 +55,8 @@ export default function Farms() {
   const [createData, setCreateData] = useState({
     name: "", latitude: "", longitude: "",
     area_dunum: "", soil_type: "", irrigation_method: "", notes: "",
+    crop_type: "TOMATO", crop_stage: "INITIAL",
+    planting_date: "", root_depth_m: "", kc_value_override: "",
   });
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
@@ -100,7 +105,7 @@ export default function Farms() {
       });
     } else {
       setCropModalMode("create");
-      setCropFormData({ crop_type: "WHEAT", crop_stage: "INITIAL", planting_date: "", root_depth_m: "", kc_value_override: "" });
+      setCropFormData({ crop_type: "TOMATO", crop_stage: "INITIAL", planting_date: "", root_depth_m: "", kc_value_override: "" });
     }
     setCropError("");
   }
@@ -191,6 +196,10 @@ export default function Farms() {
 
   async function handleCreate(e) {
     e.preventDefault();
+    if (!createData.latitude || !createData.longitude) {
+      setCreateError("Please pin your farm location on the map.");
+      return;
+    }
     setCreating(true);
     setCreateError("");
     const isFirst = farms.length === 0;
@@ -205,11 +214,30 @@ export default function Farms() {
         notes: createData.notes || null,
       });
       localStorage.setItem("hasad_active_farm", farm.id);
+
+      // Save crop config (non-fatal — farm already exists if this fails)
+      try {
+        await api.createFarmCrop(farm.id, {
+          crop_type:         createData.crop_type,
+          crop_stage:        createData.crop_stage,
+          planting_date:     createData.planting_date || null,
+          root_depth_m:      createData.root_depth_m      ? parseFloat(createData.root_depth_m)      : null,
+          kc_value_override: createData.kc_value_override ? parseFloat(createData.kc_value_override) : null,
+        });
+      } catch (cropErr) {
+        console.warn("Crop creation failed (non-fatal):", cropErr.message);
+      }
+
       if (isFirst) {
-        navigate("/");
+        navigate("/dashboard");
         return;
       }
-      setCreateData({ name: "", latitude: "", longitude: "", area_dunum: "", soil_type: "", irrigation_method: "", notes: "" });
+      setCreateData({
+        name: "", latitude: "", longitude: "",
+        area_dunum: "", soil_type: "", irrigation_method: "", notes: "",
+        crop_type: "TOMATO", crop_stage: "INITIAL",
+        planting_date: "", root_depth_m: "", kc_value_override: "",
+      });
       setShowCreateForm(false);
       loadFarms();
     } catch (err) {
@@ -226,7 +254,7 @@ export default function Farms() {
       <PageHeader
         left={<BrandLogo subtitle="Farm Management" />}
         right={<>
-          <button style={HBtn.nav} onClick={() => navigate("/")}>← Back to Dashboard</button>
+          <button style={HBtn.nav} onClick={() => navigate("/dashboard")}>← Back to Dashboard</button>
           <button style={HBtn.logout} onClick={logout}>Logout</button>
         </>}
       />
@@ -347,8 +375,20 @@ export default function Farms() {
           <form style={formStyle} onSubmit={handleUpdate}>
             <FormField label="Farm Name" value={editData.name} onChange={e => setEditData({ ...editData, name: e.target.value })} />
             <FormField label="Area (dunums)" type="number" step="0.1" value={editData.area_dunum} onChange={e => setEditData({ ...editData, area_dunum: e.target.value })} />
-            <FormField label="Soil Type" value={editData.soil_type} onChange={e => setEditData({ ...editData, soil_type: e.target.value })} />
-            <FormField label="Irrigation Method" value={editData.irrigation_method} onChange={e => setEditData({ ...editData, irrigation_method: e.target.value })} />
+            <div style={formGroup}>
+              <label style={formLabel}>Soil Type</label>
+              <select style={formInput} value={editData.soil_type || ""} onChange={e => setEditData({ ...editData, soil_type: e.target.value })}>
+                <option value="">Select soil type…</option>
+                {SOIL_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+            <div style={formGroup}>
+              <label style={formLabel}>Irrigation Method</label>
+              <select style={formInput} value={editData.irrigation_method || ""} onChange={e => setEditData({ ...editData, irrigation_method: e.target.value })}>
+                <option value="">Select irrigation method…</option>
+                {IRRIGATION_OPTIONS.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+            </div>
             <div style={formGroup}>
               <label style={formLabel}>Notes</label>
               <textarea style={formTextarea} value={editData.notes} onChange={e => setEditData({ ...editData, notes: e.target.value })} rows={3} />
@@ -515,24 +555,93 @@ function CropPill({ label, value, sub }) {
 
 function CreateForm({ data, onChange, onSubmit, loading, onCancel }) {
   const set = field => e => onChange({ ...data, [field]: e.target.value });
+
+  function handleLocationChange(lat, lng) {
+    onChange({ ...data, latitude: lat, longitude: lng });
+  }
+
   return (
     <form style={formStyle} onSubmit={onSubmit}>
       <FormField label="Farm Name *" value={data.name} onChange={set("name")} required placeholder="e.g., My Olive Grove" />
-      <div style={formRow}>
-        <FormField label="Latitude *" type="number" step="0.0001" value={data.latitude} onChange={set("latitude")} required placeholder="e.g., 32.5568" />
-        <FormField label="Longitude *" type="number" step="0.0001" value={data.longitude} onChange={set("longitude")} required placeholder="e.g., 35.8728" />
+
+      <div style={formGroup}>
+        <label style={formLabel}>Farm Location *</label>
+        <LocationPicker
+          lat={data.latitude}
+          lng={data.longitude}
+          onChange={handleLocationChange}
+        />
       </div>
+
       <div style={formRow}>
         <FormField label="Area (dunums)" type="number" step="0.1" value={data.area_dunum} onChange={set("area_dunum")} placeholder="e.g., 5.5" />
-        <FormField label="Soil Type *" value={data.soil_type} onChange={set("soil_type")} required placeholder="e.g., Loam, Clay, Sandy" />
+        <div style={formGroup}>
+          <label style={formLabel}>Soil Type *</label>
+          <select style={formInput} value={data.soil_type} onChange={set("soil_type")} required>
+            <option value="">Select soil type…</option>
+            {SOIL_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </div>
       </div>
-      <FormField label="Irrigation Method" value={data.irrigation_method} onChange={set("irrigation_method")} placeholder="e.g., Drip, Sprinkler" />
+      <div style={formGroup}>
+        <label style={formLabel}>Irrigation Method</label>
+        <select style={formInput} value={data.irrigation_method} onChange={set("irrigation_method")}>
+          <option value="">Select irrigation method…</option>
+          {IRRIGATION_OPTIONS.map(m => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </div>
       <div style={formGroup}>
         <label style={formLabel}>Notes</label>
         <textarea style={formTextarea} value={data.notes} onChange={set("notes")} placeholder="Additional notes…" rows={3} />
       </div>
+
+      {/* ── Crop Configuration ─────────────────────────────────────────── */}
+      <div style={createFormDivider}>
+        <div style={createFormDividerLine} />
+        <span style={createFormDividerLabel}>Crop Configuration</span>
+        <div style={createFormDividerLine} />
+      </div>
+
+      <div style={formRow}>
+        <div style={formGroup}>
+          <label style={formLabel}>Crop Type *</label>
+          <select style={formInput} value={data.crop_type} onChange={set("crop_type")} required>
+            {CROP_TYPES.map(ct => (
+              <option key={ct} value={ct}>{CROP_LABELS[ct]}</option>
+            ))}
+          </select>
+        </div>
+        <div style={formGroup}>
+          <label style={formLabel}>Growth Stage *</label>
+          <select style={formInput} value={data.crop_stage} onChange={set("crop_stage")} required>
+            {CROP_STAGES.map(cs => (
+              <option key={cs} value={cs}>{STAGE_LABELS[cs]}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <FormField label="Planting Date (optional)" type="date" value={data.planting_date} onChange={set("planting_date")} />
+
+      <div style={formRow}>
+        <FormField
+          label="Root Depth (m)"
+          type="number" step="0.05"
+          value={data.root_depth_m}
+          onChange={set("root_depth_m")}
+          placeholder="e.g., 0.6"
+        />
+        <FormField
+          label="Kc Override (advanced)"
+          type="number" step="0.01"
+          value={data.kc_value_override}
+          onChange={set("kc_value_override")}
+          placeholder="Leave blank for default"
+        />
+      </div>
+
       <div style={modalActions}>
-        <button type="submit" style={primaryBtn} disabled={loading}>{loading ? "Creating…" : "Create Farm"}</button>
+        <button type="submit" style={primaryBtn} disabled={loading}>{loading ? "Creating…" : "Create Farm & Save Crop"}</button>
         {onCancel && <button type="button" style={secondaryBtn} onClick={onCancel}>Cancel</button>}
       </div>
     </form>
@@ -596,3 +705,7 @@ const cropConfigBtn    = { padding: "6px 12px", borderRadius: 7, border: "1px so
 const cropInfoRow      = { display: "flex", gap: 8, flexWrap: "wrap" };
 const cropPill         = { padding: "8px 12px", background: "#F0FDF4", borderRadius: 8, border: "1px solid rgba(15,118,110,0.12)", minWidth: 80 };
 const cropNoneWarning  = { fontSize: "12px", color: "#92400E", background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 8, padding: "8px 12px", fontWeight: 600 };
+
+const createFormDivider      = { display: "flex", alignItems: "center", gap: 10, margin: "2px 0" };
+const createFormDividerLine  = { flex: 1, height: 1, background: "rgba(15,118,110,0.15)" };
+const createFormDividerLabel = { fontSize: 11, fontWeight: 700, color: "#0F766E", whiteSpace: "nowrap", padding: "3px 10px", background: "#F0FDF9", borderRadius: 999 };

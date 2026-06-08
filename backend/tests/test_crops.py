@@ -145,7 +145,7 @@ def test_new_crop_deactivates_old(client, authenticated_user, test_farm, test_cr
 
     # Create second crop
     second_crop_data = test_crop_data.copy()
-    second_crop_data["crop_type"] = "Wheat"
+    second_crop_data["crop_type"] = "Tomato"
     client.post(
         f"/api/v1/farms/{farm_id}/crop",
         json=second_crop_data,
@@ -158,7 +158,7 @@ def test_new_crop_deactivates_old(client, authenticated_user, test_farm, test_cr
         headers={"Authorization": f"Bearer {authenticated_user}"},
     )
     assert response.status_code == 200
-    assert response.json()["crop_type"] == "Wheat"
+    assert response.json()["crop_type"] == "Tomato"
     assert response.json()["is_active"] is True
 
 

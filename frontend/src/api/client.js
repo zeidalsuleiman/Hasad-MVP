@@ -79,7 +79,7 @@ export const api = {
   // Auth
   async register(fullName, email, password) {
     // Returns { requires_verification: true, email, message }
-    // Does NOT set token — user must verify email first
+    // Does NOT set token — user must verify email first.
     return request("/auth/register", {
       method: "POST",
       body: { full_name: fullName, email, password },
@@ -96,6 +96,10 @@ export const api = {
       api.setUser(data.user);
     }
     return data;
+  },
+
+  async resendVerification(email) {
+    return request("/auth/resend-verification", { method: "POST", body: { email } });
   },
 
   async login(email, password) {
@@ -129,10 +133,6 @@ export const api = {
   },
 
   async getMe() { return request("/auth/me"); },
-
-  async resendVerification(email) {
-    return request("/auth/resend-verification", { method: "POST", body: { email } });
-  },
 
   async forgotPassword(email) {
     return request("/auth/forgot-password", { method: "POST", body: { email } });
@@ -189,6 +189,15 @@ export const api = {
   // Assistant (legacy stateless endpoint — kept for compatibility)
   async chat(farmId, message) {
     return request("/assistant/chat", { method: "POST", body: { farm_id: farmId, message } });
+  },
+
+  // AI Agent — multi-step ReAct agent with tool use
+  // Response: { output: string, farm_id: string, tools_used: string[] }
+  async agentChat(farmId, userInput) {
+    return request("/agent/chat", {
+      method: "POST",
+      body: { farm_id: farmId, user_input: userInput },
+    });
   },
 
   // Chat sessions

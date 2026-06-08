@@ -9,7 +9,7 @@ RUN mkdir -p /app/node_modules
 COPY package*.json ./
 
 # Install dependencies
-RUN npm install
+RUN npm install --save --legacy-peer-deps
 
 # Copy application files
 COPY . .

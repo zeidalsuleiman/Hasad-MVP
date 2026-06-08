@@ -10,16 +10,17 @@ functions accept any reasonable user input (title-case, hyphenated, etc.).
 from typing import Optional, Tuple
 
 # ── Canonical values exposed to the rest of the app ────────────────────────
-SUPPORTED_CROPS = ["WHEAT", "TOMATO", "POTATO", "OLIVE", "MAIZE"]
+SUPPORTED_CROPS  = ["TOMATO", "OLIVE", "MEDJOOL_DATE", "CITRUS", "CUCUMBER", "EGGPLANT"]
 SUPPORTED_STAGES = ["INITIAL", "DEVELOPMENT", "MID", "LATE"]
 
-# FAO-56 Kc table aligned with the HASAD specification
+# FAO-56 Kc table — Jordanian supported crops only.
 KC_TABLE: dict[str, dict[str, float]] = {
-    "WHEAT":  {"INITIAL": 0.35, "DEVELOPMENT": 0.75, "MID": 1.15, "LATE": 0.25},
-    "TOMATO": {"INITIAL": 0.60, "DEVELOPMENT": 0.95, "MID": 1.15, "LATE": 0.80},
-    "POTATO": {"INITIAL": 0.50, "DEVELOPMENT": 0.85, "MID": 1.10, "LATE": 0.75},
-    "OLIVE":  {"INITIAL": 0.65, "DEVELOPMENT": 0.70, "MID": 0.70, "LATE": 0.65},
-    "MAIZE":  {"INITIAL": 0.40, "DEVELOPMENT": 0.80, "MID": 1.20, "LATE": 0.60},
+    "TOMATO":       {"INITIAL": 0.60, "DEVELOPMENT": 0.95, "MID": 1.15, "LATE": 0.80},
+    "OLIVE":        {"INITIAL": 0.65, "DEVELOPMENT": 0.70, "MID": 0.70, "LATE": 0.65},
+    "MEDJOOL_DATE": {"INITIAL": 0.80, "DEVELOPMENT": 0.90, "MID": 1.00, "LATE": 0.85},
+    "CITRUS":       {"INITIAL": 0.65, "DEVELOPMENT": 0.70, "MID": 0.70, "LATE": 0.65},
+    "CUCUMBER":     {"INITIAL": 0.60, "DEVELOPMENT": 0.90, "MID": 1.00, "LATE": 0.75},
+    "EGGPLANT":     {"INITIAL": 0.60, "DEVELOPMENT": 0.85, "MID": 1.05, "LATE": 0.85},
 }
 
 DEFAULT_KC = 0.70

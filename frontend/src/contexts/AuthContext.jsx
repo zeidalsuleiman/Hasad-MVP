@@ -49,9 +49,7 @@ export function AuthProvider({ children }) {
     try {
       const data = await api.register(fullName, email, password);
       // data = { requires_verification: true, email, message }
-      if (data.requires_verification) {
-        setPendingEmail(data.email);
-      }
+      if (data.requires_verification) setPendingEmail(data.email);
       return data;
     } catch (err) {
       setError(err.message);
@@ -63,7 +61,6 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       const data = await api.verifyEmail(email, code);
-      // data = { access_token, token_type, user }
       setPendingEmail(null);
       setUser(data.user);
       return data;
@@ -71,6 +68,12 @@ export function AuthProvider({ children }) {
       setError(err.message);
       throw err;
     }
+  };
+
+  const resendVerification = async (email) => {
+    setError(null);
+    try { return await api.resendVerification(email); }
+    catch (err) { setError(err.message); throw err; }
   };
 
   // ── Login + 2FA ────────────────────────────────────────────────────────────
@@ -90,7 +93,7 @@ export function AuthProvider({ children }) {
       setUser(data.user);
       return data;
     } catch (err) {
-      // If account is unverified, transition to OTP verify view and send a fresh code
+      // Unverified account — transition to OTP view and send a fresh code
       if (err.message && err.message.toLowerCase().includes("verify your email")) {
         setPendingEmail(email);
         try { await api.resendVerification(email); } catch (_) { /* best-effort */ }
@@ -122,12 +125,6 @@ export function AuthProvider({ children }) {
   };
 
   // ── Password reset ─────────────────────────────────────────────────────────
-
-  const resendVerification = async (email) => {
-    setError(null);
-    try { return await api.resendVerification(email); }
-    catch (err) { setError(err.message); throw err; }
-  };
 
   const forgotPassword = async (email) => {
     setError(null);
@@ -178,12 +175,22 @@ export function AuthProvider({ children }) {
   // ── Logout ─────────────────────────────────────────────────────────────────
 
   const logout = () => {
-    api.logout();
+    // 1. Clear all browser-stored data
+    localStorage.clear();
+    sessionStorage.clear();
+
+    // 2. Clear API client tokens
+    if (api && api.logout) api.logout();
+
+    // 3. Reset React auth state
     setUser(null);
     setError(null);
     setPendingEmail(null);
     setRequires2FA(false);
     setLoginCredentials(null);
+
+    // 4. FORCE a full browser reload to the home page
+    window.location.href = "/";
   };
 
   const value = {

@@ -6,7 +6,10 @@ from app.models.farm import Farm
 from app.models.weather import WeatherLog
 from app.models.crop import FarmCrop
 from fastapi import HTTPException, status
+import logging
 import uuid
+
+logger = logging.getLogger(__name__)
 
 
 class DiseaseService:
@@ -66,10 +69,73 @@ class DiseaseService:
         crop: Optional[FarmCrop] = None,
     ) -> DiseaseRiskAssessment:
         """
-        Calculate disease risk assessment using rule-based model.
+        Main entry point for disease risk assessment.
 
-        Version 1: Generic fungal disease risk based on weather conditions.
-        This can be replaced by a trained ML model in future versions.
+        Routes to the Random Forest ML model when USE_ML_MODEL is True and
+        the model files are present.  Falls back to the rule-based legacy
+        engine automatically on any failure — zero-downtime guarantee.
+        """
+        from app.ml.model_utils import USE_ML_MODEL, RiskModelPredictor  # lazy import
+
+        if USE_ML_MODEL:
+            try:
+                crop_type = crop.crop_type if crop else "TOMATO"
+                result = RiskModelPredictor.predict_risk(weather, crop_type)
+
+                explanation = DiseaseService._ml_explanation(
+                    risk_level=result["risk_level"],
+                    risk_score=result["risk_score"],
+                    crop_type=crop_type,
+                    factors=result["factors"],
+                )
+                return DiseaseService.save_assessment(
+                    db=db,
+                    farm_id=str(farm.id),
+                    weather_log_id=str(weather.id) if weather.id else None,
+                    disease_name=DiseaseService.DISEASE_NAME,
+                    risk_score=result["risk_score"],
+                    risk_level=result["risk_level"],
+                    triggered_rules_json={"rules": result["factors"], "model": result["model"]},
+                    explanation_text=explanation,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ML risk model unavailable (%s) — falling back to rule-based engine.", exc
+                )
+
+        return DiseaseService.calculate_disease_risk_legacy(db, farm, weather, crop)
+
+    @staticmethod
+    def _ml_explanation(risk_level: str, risk_score: float,
+                        crop_type: str, factors: List[str]) -> str:
+        """Build a human-readable explanation for an ML-derived prediction."""
+        level_text = {
+            "low":    (f"Low fungal disease risk for your {crop_type} crop. "
+                       "Current conditions are not conducive to pathogen development."),
+            "medium": (f"Moderate fungal disease risk for your {crop_type} crop. "
+                       "Conditions could support disease development — monitor closely."),
+            "high":   (f"High fungal disease risk for your {crop_type} crop. "
+                       "Conditions are highly favourable for fungal pathogens. "
+                       "Immediate preventive action is recommended."),
+        }.get(risk_level, f"Disease risk assessed at {risk_score:.0f}/100 for {crop_type}.")
+
+        if factors:
+            factor_text = " Key factors: " + "; ".join(factors[:3]) + "."
+            return level_text + factor_text
+        return level_text
+
+    @staticmethod
+    def calculate_disease_risk_legacy(
+        db: Session,
+        farm: Farm,
+        weather: WeatherLog,
+        crop: Optional[FarmCrop] = None,
+    ) -> DiseaseRiskAssessment:
+        """
+        Rule-based disease risk assessment (legacy engine).
+
+        Preserved verbatim as a safe fallback.  Called automatically when
+        USE_ML_MODEL is False or the ML model is unavailable.
 
         Pipeline:
         1. Evaluate all rules against weather conditions

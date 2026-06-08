@@ -4,7 +4,9 @@ import "./styles/theme.css";
 import React, { Suspense, lazy } from "react";
 import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
+import AdminDashboard from './components/AdminDashboard'; 
 
+const Welcome = lazy(() => import("./pages/Welcome"));
 const Auth = lazy(() => import("./pages/Auth"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Farms = lazy(() => import("./pages/Farms"));
@@ -22,32 +24,37 @@ function AppContent() {
   return (
     <Router>
       <Routes>
-        <Route
-          path="/"
-          element={isAuthenticated ? <Dashboard /> : <Navigate to="/auth" />}
-        />
+        {/* Public landing page — redirects to /dashboard if already logged in */}
+        <Route path="/" element={<Welcome />} />
         <Route path="/auth" element={<Auth />} />
+
+        {/* Protected routes */}
+        <Route
+          path="/dashboard"
+          element={isAuthenticated ? <Dashboard /> : <Navigate to="/auth" replace />}
+        />
         <Route
           path="/farms"
-          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" />}
+          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" replace />}
         />
         <Route
           path="/farms/new"
-          element={isAuthenticated ? <CreateFarm /> : <Navigate to="/auth" />}
+          element={isAuthenticated ? <CreateFarm /> : <Navigate to="/auth" replace />}
         />
         <Route
           path="/farms/:farmId"
-          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" />}
+          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" replace />}
         />
         <Route
           path="/farms/:farmId/irrigation"
-          element={isAuthenticated ? <IrrigationDetail /> : <Navigate to="/auth" />}
+          element={isAuthenticated ? <IrrigationDetail /> : <Navigate to="/auth" replace />}
         />
         <Route
           path="/farms/:farmId/disease"
-          element={isAuthenticated ? <DiseaseDetail /> : <Navigate to="/auth" />}
+          element={isAuthenticated ? <DiseaseDetail /> : <Navigate to="/auth" replace />}
         />
-        <Route path="*" element={<Navigate to="/" />} />
+
+        <Route path="/admin" element={isAuthenticated ? <AdminDashboard /> : <Navigate to="/auth" replace />} />
       </Routes>
     </Router>
   );

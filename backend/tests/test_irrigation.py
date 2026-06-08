@@ -116,7 +116,7 @@ def test_irrigation_with_kc_override(client, authenticated_user, test_farm, mock
     """Test irrigation calculation with user-provided Kc override."""
     # Create crop with KC override
     crop_data = {
-        "crop_type": "Wheat",
+        "crop_type": "Tomato",
         "crop_stage": "Mid-season",
         "kc_value_override": 1.5,
     }

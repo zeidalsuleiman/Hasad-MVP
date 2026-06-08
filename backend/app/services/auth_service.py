@@ -27,9 +27,8 @@ class AuthService:
     @staticmethod
     def register_user(db: Session, user_data: UserCreate) -> User:
         """
-        Register a new user.
-        Generates a 6-digit OTP, stores its hash, and sends a verification email.
-        Raises HTTPException if email already registered or email delivery fails.
+        Register a new user. Generates a 6-digit OTP, stores its hash, and
+        sends a verification email. The account is inactive until verified.
         """
         existing_user = db.query(User).filter(User.email == user_data.email).first()
         if existing_user:
@@ -56,31 +55,28 @@ class AuthService:
         db.commit()
         db.refresh(db_user)
 
-        # Send verification email — raises if SMTP not configured
         try:
             send_verification_email(user_data.email, otp)
-        except RuntimeError:
-            # SMTP not configured — delete user and surface a clear error
-            db.delete(db_user)
-            db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=(
-                    "Email delivery is not configured on this server. "
-                    "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM "
-                    "in the backend environment and restart."
-                ),
-            )
         except Exception as e:
-            db.delete(db_user)
-            db.commit()
-            logger.error(f"Failed to send verification email to {user_data.email}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to send verification email: {e}",
-            )
+            if settings.debug:
+                # In development the OTP was already printed to the terminal by
+                # send_verification_email before the SMTP attempt.  Keep the user
+                # and return success so the developer can complete sign-up from logs.
+                logger.warning(
+                    "[DEV] SMTP delivery failed (%s) — user created, OTP is in logs above. "
+                    "email=%s",
+                    e, user_data.email,
+                )
+            else:
+                db.delete(db_user)
+                db.commit()
+                logger.error("Failed to send verification email to %s: %s", user_data.email, e)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to send verification email. Please try again later.",
+                )
 
-        logger.info(f"User registered, verification OTP sent: {user_data.email}")
+        logger.info("User registered, verification OTP sent: %s", user_data.email)
         return db_user
 
     @staticmethod
@@ -92,20 +88,16 @@ class AuthService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid email or verification code",
             )
-
         if user.is_verified:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Account is already verified",
             )
-
-        otp_hash = hash_token(otp)
-        if user.activation_token_hash != otp_hash:
+        if user.activation_token_hash != hash_token(otp):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid verification code",
             )
-
         if user.activation_token_expires_at and user.activation_token_expires_at < _now():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -118,9 +110,43 @@ class AuthService:
         user.activation_token_expires_at = None
         db.commit()
         db.refresh(user)
-
-        logger.info(f"Email verified: {user.email}")
+        logger.info("Email verified: %s", user.email)
         return user
+
+    @staticmethod
+    def resend_verification(db: Session, email: str) -> None:
+        """Resend a verification OTP. Silent no-op for unknown emails."""
+        user = db.query(User).filter(User.email == email).first()
+        if not user:
+            return
+        if user.is_verified:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This account is already verified. Please log in.",
+            )
+
+        otp = generate_otp()
+        user.activation_token_hash = hash_token(otp)
+        user.activation_token_expires_at = _now() + timedelta(hours=settings.verification_expire_hours)
+        db.commit()
+
+        try:
+            send_verification_email(email, otp)
+        except Exception as e:
+            if settings.debug:
+                # OTP already logged by send_verification_email above.
+                # Don't surface the raw SMTP error to the browser in dev.
+                logger.warning(
+                    "[DEV] SMTP delivery failed on resend (%s) — OTP is in logs above. email=%s",
+                    e, email,
+                )
+            else:
+                logger.error("Failed to resend verification email to %s: %s", email, e)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to send verification email. Please try again later.",
+                )
+        logger.info("Verification OTP resent: %s", email)
 
     @staticmethod
     def authenticate_user(db: Session, email: str, password: str) -> User:
@@ -145,43 +171,6 @@ class AuthService:
             )
 
         return user
-
-    @staticmethod
-    def resend_verification(db: Session, email: str) -> None:
-        """
-        Resend a verification OTP to an unverified user.
-        Silent no-op if the email doesn't exist (prevents enumeration).
-        Raises HTTPException if the account is already verified.
-        """
-        user = db.query(User).filter(User.email == email).first()
-        if not user:
-            logger.info(f"Resend verification requested for unknown email: {email}")
-            return
-
-        if user.is_verified:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This account is already verified. Please log in.",
-            )
-
-        otp = generate_otp()
-        otp_hash = hash_token(otp)
-        otp_expires = _now() + timedelta(hours=settings.verification_expire_hours)
-
-        user.activation_token_hash = otp_hash
-        user.activation_token_expires_at = otp_expires
-        db.commit()
-
-        try:
-            send_verification_email(email, otp)
-        except Exception as e:
-            logger.error(f"Failed to resend verification email to {email}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to send verification email: {e}",
-            )
-
-        logger.info(f"Verification OTP resent: {email}")
 
     @staticmethod
     def request_password_reset(db: Session, email: str) -> None:

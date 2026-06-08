@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     # External APIs
     openweather_api_key: Optional[str] = None
     groq_api_key: Optional[str] = None
+    google_api_key: Optional[str] = None   # for ChatGoogleGenerativeAI (Gemini)
 
     class Config:
         env_file = ".env"

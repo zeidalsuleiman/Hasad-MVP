@@ -27,7 +27,6 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
     """
     Register a new user. Sends a 6-digit OTP to the provided email.
     The user must verify via /auth/verify-email before they can log in.
-    Returns 503 if SMTP is not configured.
     """
     user = AuthService.register_user(db, user_data)
     return RegisterResponse(email=user.email)
@@ -45,6 +44,13 @@ def verify_email(request: VerifyEmailRequest, db: Session = Depends(get_db)):
         access_token=token,
         user=UserResponse.model_validate(user),
     )
+
+
+@router.post("/resend-verification")
+def resend_verification(request: PasswordResetRequest, db: Session = Depends(get_db)):
+    """Resend a verification OTP. Always returns 200 to prevent email enumeration."""
+    AuthService.resend_verification(db, request.email)
+    return {"message": "If your account exists and is unverified, a new code has been sent"}
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -79,16 +85,6 @@ def login_with_2fa(request: LoginWith2FARequest, db: Session = Depends(get_db)):
 @router.get("/me", response_model=UserResponse)
 def get_me(current_user: User = Depends(get_current_user)):
     return UserResponse.model_validate(current_user)
-
-
-@router.post("/resend-verification")
-def resend_verification(request: PasswordResetRequest, db: Session = Depends(get_db)):
-    """
-    Resend a verification OTP to an unverified account.
-    Always returns 200 to prevent email enumeration.
-    """
-    AuthService.resend_verification(db, request.email)
-    return {"message": "If your account exists and is unverified, a new code has been sent"}
 
 
 @router.post("/forgot-password", response_model=PasswordResetRequestResponse)

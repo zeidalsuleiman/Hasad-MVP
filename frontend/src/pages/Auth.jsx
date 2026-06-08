@@ -89,10 +89,10 @@ export default function Auth() {
   const [errMsg,    setErrMsg]    = useState("");
   const [fieldErrs, setFieldErrs] = useState({});
 
-  // Email verification (after registration or unverified login)
-  const [verifCode,       setVerifCode]       = useState("");
-  const [resendStatus,    setResendStatus]    = useState(null);  // null | loading | sent | error
-  const [resendMsg,       setResendMsg]       = useState("");
+  // Email verification (after registration or unverified login attempt)
+  const [verifCode,    setVerifCode]    = useState("");
+  const [resendStatus, setResendStatus] = useState(null); // null | loading | sent | error
+  const [resendMsg,    setResendMsg]    = useState("");
 
   // Forgot password modal
   const [forgotOpen,    setForgotOpen]    = useState(false);
@@ -114,7 +114,7 @@ export default function Auth() {
   } = useAuth();
 
   useEffect(() => {
-    if (isAuthenticated) navigate("/", { replace: true });
+    if (isAuthenticated) navigate("/dashboard", { replace: true });
   }, [isAuthenticated, navigate]);
 
   useEffect(() => {
@@ -238,7 +238,7 @@ export default function Auth() {
     (tab === "signup" && !fullName) ||
     status === "loading";
 
-  // ── Email Verification View (after registration) ───────────────────────────
+  // ── Email Verification View ───────────────────────────────────────────────
   if (pendingEmail) {
     return (
       <div style={styles.wrap}>
@@ -417,7 +417,7 @@ export default function Auth() {
 
           {tab === "signup" && status === "success" && (
             <div style={styles.okBox}>
-              Registration successful! Check your email for a verification code.
+              Account created! Check your email for a verification code.
             </div>
           )}
         </form>
