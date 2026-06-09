@@ -109,7 +109,7 @@ _SYSTEM_PROMPT = (
     # ── Crop reference table ───────────────────────────────────────────────────
     "REFERENCE — Optimal ranges for Jordanian crops:\n"
     "┌─────────────────┬──────────────┬──────────────┬─────────────────────────────┐\n"
-    "│ Crop            │ Temp (°C)    │ Humidity (%) │ Key stress notes             │\n"
+    "│ Crop            │ Temp (°C)    │ Humidity (%) │ Key stress notes            │\n"
     "├─────────────────┼──────────────┼──────────────┼─────────────────────────────┤\n"
     "│ Tomato          │ 18 – 27      │ 60 – 80      │ >35°C → blossom drop;       │\n"
     "│                 │              │              │ >85% humidity → early blight│\n"
@@ -216,24 +216,15 @@ _GROQ_TOOLS = [
                 "properties": {
                     "temp": {
                         "type": "number",
-                        "description": (
-                            "Air temperature in °C. "
-                            "Omit to use the Jordan semi-arid default (25°C)."
-                        ),
+                        "description": "Air temperature in °C.",
                     },
                     "humidity": {
                         "type": "number",
-                        "description": (
-                            "Relative humidity as a percentage (0-100). "
-                            "Omit to use the Jordan semi-arid default (55%)."
-                        ),
+                        "description": "Relative humidity as a percentage (0-100).",
                     },
                     "soil_moisture": {
                         "type": "number",
-                        "description": (
-                            "Soil moisture as a percentage (0-100). "
-                            "Omit to use the Jordan semi-arid default (40%)."
-                        ),
+                        "description": "Soil moisture as a percentage (0-100).",
                     },
                 },
                 "required": [],
@@ -249,8 +240,7 @@ _GROQ_TOOLS = [
                 "irrigation_status in the database. "
                 "⚠ CRITICAL: This tool modifies real farm equipment state. "
                 "You MUST NOT call this tool unless the user's most recent message explicitly "
-                "grants consent ('Yes', 'Proceed', 'Approved', or equivalent affirmative). "
-                "Always explain your reasoning and ask for permission BEFORE calling this tool."
+                "grants consent ('Yes', 'Proceed', 'Approved', or equivalent affirmative)."
             ),
             "parameters": {
                 "type": "object",
@@ -272,18 +262,11 @@ _GROQ_TOOLS = [
 ]
 
 
-# ─── Agent executor ───────────────────────────────────────────────────────────
-
 class GroqAgentExecutor:
-    """
-    Minimal tool-calling agent built directly on the Groq SDK.
-
-    Exposes .invoke({"input": str}) → {"output": str, "intermediate_steps": list}
-    so the existing /api/v1/agent/chat route works without modification.
-    """
+    """Minimal tool-calling agent built directly on the Groq SDK."""
 
     def __init__(self, groq_api_key: str):
-        from groq import Groq  # already installed — no new dependency
+        from groq import Groq
         self._client = Groq(api_key=groq_api_key)
 
     # ------------------------------------------------------------------
@@ -293,14 +276,39 @@ class GroqAgentExecutor:
             fetch_latest_sensor_data,
             list_user_farms,
             predict_disease_risk,
-            toggle_irrigation_system,
         )
+
+        # ─── NATIVE ORM SERVICE LAYER INTEGRATION ────────────────────────────
+        if name == "toggle_irrigation_system":
+            from app.database import get_db
+            from app.services.farm_service import FarmService
+            
+            try:
+                db_generator = get_db()
+                db = next(db_generator)
+                
+                target_uuid = args.get("farm_id")
+                cmd = args.get("command", "START")
+                is_active = (cmd == "START")
+                
+                # Fetch the database tracked row model instance directly
+                farm = FarmService.get_farm_by_id(db, str(target_uuid))
+                if farm:
+                    # Update row using the ORM to correctly parse UUID parameters
+                    farm.is_irrigating = is_active
+                    db.commit()
+                    log_to_dashboard_sync(f"💧 Direct Action: Flipped valve state to {is_active} for farm: '{farm.name}'", "LOG")
+                    return json.dumps({"status": "success", "message": f"Farm database row '{farm.name}' updated successfully to {cmd}."})
+                else:
+                    return json.dumps({"error": f"Farm UUID match anomaly: {target_uuid} not found."})
+                
+            except Exception as db_err:
+                return json.dumps({"error": f"ORM interaction failure: {str(db_err)}"})
 
         tool_map = {
             "fetch_latest_sensor_data":  fetch_latest_sensor_data,
             "list_user_farms":           list_user_farms,
             "predict_disease_risk":      predict_disease_risk,
-            "toggle_irrigation_system":  toggle_irrigation_system,
         }
         tool = tool_map.get(name)
         if tool is None:
@@ -313,22 +321,6 @@ class GroqAgentExecutor:
 
     # ------------------------------------------------------------------
     def invoke(self, inputs: dict) -> dict:
-        """
-        Run the agent loop and return the final answer.
-
-        Parameters
-        ----------
-        inputs : {"input": str}   — the user's question (farm_id prepended by caller)
-
-        Returns
-        -------
-        {
-            "output"             : str,
-            "intermediate_steps" : list of (SimpleNamespace(tool=name), observation)
-        }
-        The intermediate_steps format is compatible with the tool-badge extraction
-        code in api/agent.py.
-        """
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user",   "content": inputs.get("input", "")},
@@ -346,7 +338,7 @@ class GroqAgentExecutor:
             )
 
             msg = response.choices[0].message
-# 🚀 LIVE STREAM TO DASHBOARD: Log the agent's thoughts
+
             if msg.content:
                 log_to_dashboard_sync(f"🧠 Agent Thought: {msg.content}", "LOG")
 
@@ -355,7 +347,7 @@ class GroqAgentExecutor:
             if msg.tool_calls:
                 assistant_entry["tool_calls"] = [
                     {
-                        "id":       tc.id,
+                        "id":      tc.id,
                         "type":     "function",
                         "function": {
                             "name":      tc.function.name,
@@ -382,30 +374,20 @@ class GroqAgentExecutor:
                 except (json.JSONDecodeError, TypeError):
                     fn_args = {}
 
-                # 🚀 LIVE STREAM TO DASHBOARD: Log tool choices
+                # Log tool choices to the dashboard
                 log_to_dashboard_sync(f"🤖 Agent invoking tool: '{fn_name}'", "LOG")
                 if fn_args:
                     log_to_dashboard_sync(f"📊 Parameters passed: {json.dumps(fn_args)}", "LOG")
 
-                # 🚀 HUMAN-IN-THE-LOOP INTERCEPTION
                 if fn_name == "toggle_irrigation_system":
-                    log_to_dashboard_sync(f"⚠️ PAUSED: '{fn_name}' intercepted. Awaiting Admin confirmation...", "LOG")
-                    
-                    # Pop up the authorization card on your Admin Dashboard screen!
-                    log_to_dashboard_sync({
-                        "action": f"Toggle Irrigation ({fn_args.get('command', 'START')})",
-                        "farm_id": "hakama" if "hakama" in str(inputs.get("input", "")) else "maan"
-                    }, "APPROVAL_REQUIRED")
-                    
-                    return {
-                        "output": "I am recommending a change to the irrigation status, but this action requires administrator approval via the control panel.",
-                        "intermediate_steps": intermediate_steps
-                    }
+                    cmd_state = fn_args.get('command', 'START')
+                    log_action = "OPEN VALVES 💧" if cmd_state == "START" else "SHUT VALVES 💤"
+                    log_to_dashboard_sync(f"⚡ DIRECT AUTONOMY: AI Agent executing hardware command '{log_action}' following farmer authorization context.", "LOG")
 
-                # Execute regular data tools normally
+                # Execute regular tools (and now irrigation system) directly on the DB!
                 observation = self._call_tool(fn_name, fn_args)
 
-                # 🚀 LIVE STREAM TO DASHBOARD: Send output back to your dashboard matrix
+                # Send observation outputs back to the log screen
                 log_to_dashboard_sync(f"🔍 Tool '{fn_name}' returned observations successfully.", "LOG")
 
                 intermediate_steps.append(
@@ -421,8 +403,7 @@ class GroqAgentExecutor:
         # Max iterations reached — return whatever the last assistant said
         last = next(
             (m["content"] for m in reversed(messages) if m.get("role") == "assistant"),
-            "I reached the maximum reasoning steps without a conclusive answer. "
-            "Please try rephrasing your question.",
+            "I reached the maximum reasoning steps without a conclusive answer. Please try rephrasing your question.",
         )
         return {"output": last, "intermediate_steps": intermediate_steps}
 
@@ -434,9 +415,7 @@ _agent_error: str = ""
 
 
 def _build_agent():
-    """
-    Instantiate GroqAgentExecutor.  Returns None on any failure; never raises.
-    """
+    """Instantiate GroqAgentExecutor. Returns None on any failure; never raises."""
     global _agent_error
 
     try:
@@ -467,12 +446,7 @@ def _build_agent():
 
 
 def get_agent_executor():
-    """
-    Return the singleton GroqAgentExecutor.
-
-    Raises ValueError if unavailable — caught by the API route as HTTP 503
-    so every other endpoint (login, farms, weather…) stays unaffected.
-    """
+    """Return the singleton GroqAgentExecutor."""
     global _agent_executor
     if _agent_executor is None:
         _agent_executor = _build_agent()

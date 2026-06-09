@@ -1,6 +1,9 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from sqlalchemy import text
+from pydantic import BaseModel
+
 from app.database import get_db
 from app.schemas.farm import FarmCreate, FarmUpdate, FarmResponse
 from app.schemas.crop import CropCreate, CropUpdate, CropResponse
@@ -10,8 +13,15 @@ from app.models.crop import FarmCrop
 from app.services.farm_service import FarmService
 from app.services import crop_service
 from app.api.deps import get_current_user
+from app.api.admin import log_to_admin 
 
+# Create a single, clean master router
 router = APIRouter()
+
+# Pydantic schema for direct farmer valve control
+class IngestIrrigationToggle(BaseModel):
+    farm_name: str
+    target_state: bool  # True to open valves, False to shut them
 
 
 def _crop_response(crop: FarmCrop) -> CropResponse:
@@ -24,6 +34,8 @@ def _crop_response(crop: FarmCrop) -> CropResponse:
     resp = CropResponse.model_validate(crop)
     return resp.model_copy(update={"kc_effective": round(kc, 4), "kc_source": kc_src})
 
+
+# ─── CORE FARM MANAGEMENT ENDPOINTS ──────────────────────────────────────────
 
 @router.get("", response_model=List[FarmResponse])
 def list_farms(
@@ -84,6 +96,8 @@ def delete_farm(
     FarmService.delete_farm(db, farm)
 
 
+# ─── CROP PROFILE SUB-ROUTING ENDPOINTS ──────────────────────────────────────
+
 @router.get("/{farm_id}/crop", response_model=CropResponse)
 def get_farm_crop(
     farm_id: str,
@@ -134,3 +148,34 @@ def update_farm_crop(
         )
     updated_crop = FarmService.update_crop(db, crop, crop_data)
     return _crop_response(updated_crop)
+
+
+# ─── AUTONOMOUS VALVE DIRECT TOGGLE ROUTE ───────────────────────────────────
+
+@router.post("/toggle-irrigation")
+async def farmer_direct_irrigation(payload: IngestIrrigationToggle, db: Session = Depends(get_db)):
+    """Allows direct farmer execution of hardware valves bypassing admin gates."""
+    try:
+        state_str = "true" if payload.target_state else "false"
+        log_action = "OPENED VALVES 💧" if payload.target_state else "SHUT VALVES 💤"
+        
+        result = db.execute(
+            text(f"UPDATE farms SET is_irrigating = {state_str} WHERE name = :farm_name"),
+            {"farm_name": payload.farm_name}
+        )
+        db.commit()
+        
+        await log_to_admin(
+            f"🧑‍🌾 Farmer directly {log_action} for farm context: '{payload.farm_name}' (No approval required)", 
+            "LOG"
+        )
+        
+        return {
+            "status": "success",
+            "current_state": payload.target_state,
+            "message": f"Valves successfully updated for {payload.farm_name}."
+        }
+        
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to communicate with valve hardware: {str(e)}")

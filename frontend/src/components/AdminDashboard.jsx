@@ -82,9 +82,9 @@ export default function AdminDashboard() {
     }
   }, []);
 
-  // ─── LIVE USER DELETION PIPELINE ─────────────────────────────────────────
+  // ─── VISIBLE DIAGNOSTIC USER DELETION PIPELINE ────────────────────────────
   const handleDeleteUser = async (userId) => {
-    if (!window.confirm("Are you absolutely sure you want to permanently delete this user from HASAD?")) return;
+    if (!window.confirm("Are you absolutely sure you want to permanently delete this user and all their farms from HASAD?")) return;
     
     try {
       const token = window.localStorage.getItem('hasad_token') ?? '';
@@ -94,16 +94,17 @@ export default function AdminDashboard() {
       });
       
       if (response.ok) {
-        // Instantly refresh metrics on the single screen dashboard
+        // Reload your matrix list immediately so the row disappears
         fetchMasterData();
+        window.alert("Account and all associated farm metrics successfully purged!");
       } else {
-        window.console.error("Server refused account removal parameters.");
+        const errorDetails = await response.json().catch(() => ({}));
+        window.alert(`Database rejected command: ${errorDetails.detail || 'Foreign Constraint Blocker'}`);
       }
     } catch (err) {
-      window.console.error("Error executing user deletion pipeline", err);
+      window.alert("Network link failure: Could not reach the administration endpoint.");
     }
   };
-
   // Hook into lifecycle rules safely
   useEffect(() => {
     connectWebSocket();
@@ -256,14 +257,9 @@ export default function AdminDashboard() {
                         <button
                           onClick={() => handleDeleteUser(u.id)}
                           style={{
-                            background: 'none',
-                            border: 'none',
-                            color: '#94A3B8',
-                            fontSize: '16px',
-                            fontWeight: 'bold',
-                            cursor: 'pointer',
-                            padding: '4px 8px',
-                            borderRadius: '4px',
+                            background: 'none', border: 'none', color: '#94A3B8',
+                            fontSize: '16px', fontWeight: 'bold', cursor: 'pointer',
+                            padding: '4px 8px', borderRadius: '4px',
                             transition: 'color 0.2s, background-color 0.2s',
                           }}
                           onMouseEnter={(e) => {

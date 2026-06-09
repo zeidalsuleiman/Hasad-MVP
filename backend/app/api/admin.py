@@ -43,12 +43,11 @@ async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            # Keep the channel open and listening for heartbeats
             await websocket.receive_text()
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
-# Public helper function we will call later from your AI Agent
+# Public helper function called from the AI Agent
 async def log_to_admin(message: str, log_type: str = "LOG"):
     payload = {"type": log_type, "data": message}
     await manager.broadcast(payload)
@@ -64,62 +63,34 @@ async def process_agent_approval(payload: ApprovalPayload, db: Session = Depends
     if payload.approved:
         try:
             db.execute(
-                text("UPDATE farms SET is_irrigating = true WHERE name = :farm_id"),
-                {"farm_id": payload.farm_id}
+                text("UPDATE farms SET is_irrigating = true WHERE name = :name"),
+                {"name": payload.farm_id}
             )
-            db.commit() # Save to PostgreSQL
-            
+            db.commit()
             await log_to_admin(f"✅ Admin APPROVED execution for farm '{payload.farm_id}'", "LOG")
-            return {
-                "status": "executed",
-                "message": f"Irrigation authorized. Database updated for {payload.farm_id}."
-            }
+            return {"status": "executed", "message": "Irrigation authorized."}
         except Exception as e:
             db.rollback()
-            await log_to_admin(f"⚠️ Database write error: {str(e)}", "LOG")
             raise HTTPException(status_code=500, detail="Database write error")
     else:
         try:
             db.execute(
-                text("UPDATE farms SET is_irrigating = false WHERE name = :farm_id"),
-                {"farm_id": payload.farm_id}
+                text("UPDATE farms SET is_irrigating = false WHERE name = :name"),
+                {"name": payload.farm_id}
             )
             db.commit()
-            
             await log_to_admin(f"❌ Admin DENIED execution for farm '{payload.farm_id}'", "LOG")
-            return {
-                "status": "denied",
-                "message": "Action rejected. System locked down."
-            }
+            return {"status": "denied", "message": "Action rejected."}
         except Exception as e:
             db.rollback()
             raise HTTPException(status_code=500, detail="Database write error")
 
 @router.get("/mock-trigger")
 async def trigger_mock_card():
-    await log_to_admin({
-        "action": "Activate Smart Irrigation Valves",
-        "farm_id": "hakama"
-    }, "APPROVAL_REQUIRED")
-    return {"message": "Mock card dispatched to dashboard successfully!"}
+    await log_to_admin({"action": "Activate Smart Irrigation Valves", "farm_id": "maan"}, "APPROVAL_REQUIRED")
+    return {"message": "Mock card dispatched successfully!"}
 
-@router.get("/users/all")
-def get_all_system_users(db: Session = Depends(get_db)):
-    try:
-        result = db.execute(text("SELECT id, username, email, role FROM users")).fetchall()
-        users_list = []
-        for row in result:
-            users_list.append({
-                "id": str(row[0]),
-                "username": row[1],
-                "email": row[2],
-                "role": row[3]
-            })
-        return users_list
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch global user matrix: {str(e)}")
-
-# ─── RESTORED & ALIGNED REAL-TIME MASTER DATA COMPILATION MATRIX ───────────────
+# ─── REAL-TIME MASTER DATA COMPILATION ENGINE ───────────────────
 @router.get("/master-data")
 def get_all_system_master_data(db: Session = Depends(get_db)):
     master_data = {
@@ -127,148 +98,149 @@ def get_all_system_master_data(db: Session = Depends(get_db)):
         "weather_logs": [], "recommendations": [], "chat_logs": []
     }
     
+    def resolve_row_dict(result_cursor, row_data):
+        cols = list(result_cursor.keys())
+        return {cols[i]: row_data[i] for i in range(len(cols))}
+    
+    # 1. USERS
     try:
-        # 1. USERS
-        u_rows = db.execute(text("SELECT * FROM users")).mappings().all()
-        master_data["users"] = [{
-            "id": str(r.get("id")),
-            "username": r.get("email").split('@')[0] if r.get("email") else "User",
-            "email": r.get("email"),
-            "role": r.get("role") or "farmer"
-        } for r in u_rows]
-
-        # 2. FARMS
-        f_rows = db.execute(text("SELECT * FROM farms")).mappings().all()
-        master_data["farms"] = [{
-            "id": str(r.get("id")),
-            "name": r.get("name"),
-            "user_id": str(r.get("user_id")),
-            "is_irrigating": bool(r.get("is_irrigating"))
-        } for r in f_rows]
-
-        # 3. CROPS (Targeting real table 'farm_crops')
-        c_rows = db.execute(text("SELECT * FROM farm_crops")).mappings().all()
-        master_data["crops"] = [{
-            "id": str(r.get("id")),
-            "farm_id": str(r.get("farm_id")),
-            "crop_type": r.get("crop_name") or r.get("crop_type") or "Crop Profile",
-            "planting_date": str(r.get("planting_date") or "N/A")
-        } for r in c_rows]
-
-        # 4. WEATHER LOGS (With fallback verification for temperature & humidity keys)
-        w_rows = db.execute(text("SELECT * FROM weather_logs ORDER BY id DESC LIMIT 10")).mappings().all()
-        master_data["weather_logs"] = [{
-            "id": str(r.get("id")),
-            "temperature": r.get("temperature") if r.get("temperature") is not None else r.get("temp") if r.get("temp") else "N/A" ,
-            "humidity": r.get("humidity") if r.get("humidity") is not None else r.get("humid") if r.get("humid") else "N/A",
-            "created_at": str(r.get("timestamp") or r.get("created_at") or "N/A")
-        } for r in w_rows]
-
-        # 5. RECOMMENDATIONS (With fallback verification for amount values)
-        r_rows = db.execute(text("SELECT * FROM irrigation_recommendations ORDER BY id DESC LIMIT 10")).mappings().all()
-        master_data["recommendations"] = [{
-            "id": str(r.get("id")),
-            "farm_id": str(r.get("farm_id")),
-            "text": f"Apply {r.get('water_amount_mm')}mm of water" if r.get('water_amount_mm') is not None else f"Apply {r.get('amount')}mm of water" if r.get('amount') is not None else "Standard Recommendation",
-            "created_at": str(r.get("created_at") or r.get("timestamp") or "N/A")
-        } for r in r_rows]
-
-        # 6. CHAT LOGS (Targeting real table 'chat_messages')
-        ch_rows = db.execute(text("SELECT * FROM chat_messages ORDER BY id DESC LIMIT 10")).mappings().all()
-        master_data["chat_logs"] = [{
-            "id": str(r.get("id")),
-            "user_id": str(r.get("user_id")),
-            "message": r.get("user_query") or r.get("message") or "Query text",
-            "response": r.get("ai_response") or r.get("response") or "AI response text",
-            "created_at": str(r.get("timestamp") or r.get("created_at") or "N/A")
-        } for r in ch_rows]
-
+        res = db.execute(text("SELECT * FROM users"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            email_val = d.get("email") or ""
+            master_data["users"].append({
+                "id": str(d.get("id") or d.get("user_id") or "N/A"),
+                "username": d.get("username") or (email_val.split('@')[0] if email_val else "User"),
+                "email": email_val or "N/A",
+                "role": d.get("role") or "farmer"
+            })
     except Exception as e:
-        print(f"❌ Real-time mapping layout adjustment fault: {str(e)}")
+        print(f"⚠️ Users adaptive fetch warning: {str(e)}")
+
+    # 2. FARMS
+    try:
+        res = db.execute(text("SELECT * FROM farms"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            master_data["farms"].append({
+                "id": str(d.get("id") or d.get("farm_id") or "N/A"),
+                "name": d.get("name") or "Unknown Farm",
+                "user_id": str(d.get("user_id") or "N/A"),
+                "is_irrigating": bool(d.get("is_irrigating"))
+            })
+    except Exception as e:
+        print(f"⚠️ Farms adaptive fetch warning: {str(e)}")
+
+    # 3. CROPS
+    try:
+        res = db.execute(text("SELECT * FROM farm_crops"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            master_data["crops"].append({
+                "id": str(d.get("id") or d.get("crop_id") or "N/A"),
+                "farm_id": str(d.get("farm_id") or "N/A"),
+                "crop_type": d.get("crop_name") or d.get("crop_type") or "N/A",
+                "planting_date": str(d.get("planting_date") or "N/A")
+            })
+    except Exception as e:
+        print(f"⚠️ Crops adaptive fetch warning: {str(e)}")
+
+    # 4. WEATHER LOGS
+    try:
+        res = db.execute(text("SELECT * FROM weather_logs ORDER BY id DESC LIMIT 10"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            temp_val = next((d[k] for k in ["temperature", "temp", "temperature_c"] if k in d and d[k] is not None), "N/A")
+            humid_val = next((d[k] for k in ["humidity", "humid", "humidity_percentage"] if k in d and d[k] is not None), "N/A")
+            time_val = next((str(d[k]) for k in ["timestamp", "created_at", "date"] if k in d and d[k] is not None), "N/A")
+            master_data["weather_logs"].append({
+                "id": str(d.get("id") or "N/A"), "temperature": temp_val, "humidity": humid_val, "created_at": time_val
+            })
+    except Exception as e:
+        print(f"⚠️ Weather logs adaptive fetch warning: {str(e)}")
+
+    # 5. RECOMMENDATIONS
+    try:
+        res = db.execute(text("SELECT * FROM irrigation_recommendations ORDER BY id DESC LIMIT 10"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            amt_val = next((d[k] for k in ["water_amount_mm", "amount", "water_needed"] if k in d and d[k] is not None), None)
+            time_val = next((str(d[k]) for k in ["created_at", "timestamp", "date"] if k in d and d[k] is not None), "N/A")
+            master_data["recommendations"].append({
+                "id": str(d.get("id") or "N/A"), "farm_id": str(d.get("farm_id") or "N/A"),
+                "text": f"Apply {amt_val}mm of water" if amt_val is not None else "Standard Recommendation",
+                "created_at": time_val
+            })
+    except Exception as e:
+        print(f"⚠️ Recommendations adaptive fetch warning: {str(e)}")
+
+    # 6. CHAT LOGS
+    try:
+        res = db.execute(text("SELECT * FROM chat_messages ORDER BY id DESC LIMIT 10"))
+        for r in res.fetchall():
+            d = resolve_row_dict(res, r)
+            msg_val = next((d[k] for k in ["user_query", "message", "query_text"] if k in d), "N/A")
+            resp_val = next((d[k] for k in ["ai_response", "response", "reply_text"] if k in d), "N/A")
+            time_val = next((str(d[k]) for k in ["timestamp", "created_at", "date"] if k in d and d[k] is not None), "N/A")
+            master_data["chat_logs"].append({
+                "id": str(d.get("id") or "N/A"), "user_id": str(d.get("user_id") or "N/A"),
+                "message": msg_val, "response": resp_val, "created_at": time_val
+            })
+    except Exception as e:
+        print(f"⚠️ Chat logs adaptive fetch warning: {str(e)}")
         
     return master_data
 
-
-@router.get("/debug-weather")
-def debug_weather_logs(db: Session = Depends(get_db)):
-    try:
-        # 1. Execute a raw unfiltered query
-        result = db.execute(text("SELECT * FROM weather_logs LIMIT 10"))
-        
-        # 2. Extract the exact column names directly from the database engine
-        columns = list(result.keys())
-        raw_tuples = result.fetchall()
-        
-        # 3. Zip the actual columns and raw values together with absolutely no default fallbacks
-        unfiltered_rows = []
-        for row in raw_tuples:
-            row_map = {}
-            for index, col_name in enumerate(columns):
-                row_map[col_name] = row[index]
-            unfiltered_rows.append(row_map)
-            
-        # 4. Force print directly to your terminal logs (docker-compose logs backend)
-        print("\n🔍 🚨 --- RAW WEATHER LOGS TELEMETRY DEBUG START --- 🚨 🔍")
-        print(f"Database Columns Found: {columns}")
-        print(f"Raw Database Row Contents: {unfiltered_rows}")
-        print("🔍 🚨 --- RAW WEATHER LOGS TELEMETRY DEBUG END --- 🚨 🔍\n")
-        
-        return {
-            "postgres_columns_detected": columns,
-            "raw_unfiltered_database_rows": unfiltered_rows
-        }
-    except Exception as e:
-        return {"error": f"Raw diagnostic query failed: {str(e)}"}
-
-
+# ─── RELIABLE CASCADING DATABASE PURGE SYSTEM ────────────────────────────────
 @router.delete("/users/{user_id}")
 async def delete_system_user(user_id: str, db: Session = Depends(get_db)):
     try:
-        # 1. Purge all chat logs associated with this user
-        db.execute(
-            text("DELETE FROM chat_messages WHERE user_id = :user_id"),
-            {"user_id": user_id}
-        )
+        print(f"\n🗑️ [START] Initiating full cascade purge for user_id: {user_id}")
         
-        # 2. Purge all irrigation recommendations tied to this user's farms
-        db.execute(
-            text("""
-                DELETE FROM irrigation_recommendations 
-                WHERE farm_id IN (SELECT id FROM farms WHERE user_id = :user_id)
-            """),
+        # 1. Fetch all farm IDs belonging to this user first to resolve deep foreign keys
+        farm_rows = db.execute(
+            text("SELECT id FROM farms WHERE user_id = :user_id"), 
             {"user_id": user_id}
-        )
+        ).fetchall()
+        farm_ids = [str(row[0]) for row in farm_rows]
+        print(f"🔍 Found linked farm IDs to clear: {farm_ids}")
+
+        # 2. Clear chat messages recorded by this user
+        db.execute(text("DELETE FROM chat_messages WHERE user_id = :user_id"), {"user_id": user_id})
+
+        # 3. Clear all deep farm metrics using explicit IDs to bypass structural variations
+        if farm_ids:
+            for f_id in farm_ids:
+                try:
+                    db.execute(text("DELETE FROM weather_logs WHERE farm_id = :f_id"), {"f_id": f_id})
+                except Exception as e:
+                    print(f"⚠️ Weather logs table bypass or naming variance: {str(e)}")
+                
+                try:
+                    db.execute(text("DELETE FROM irrigation_recommendations WHERE farm_id = :f_id"), {"f_id": f_id})
+                except Exception as e:
+                    print(f"⚠️ Recommendations table bypass or naming variance: {str(e)}")
+                    
+                try:
+                    db.execute(text("DELETE FROM farm_crops WHERE farm_id = :f_id"), {"f_id": f_id})
+                except Exception as e:
+                    print(f"⚠️ Crops table bypass or naming variance: {str(e)}")
+
+            # 4. Now that dependencies are cleared, delete the primary farm rows
+            db.execute(text("DELETE FROM farms WHERE user_id = :user_id"), {"user_id": user_id})
+            print(f"✅ Successfully deleted farms linked to user: {user_id}")
+
+        # 5. Finally, delete the core user record
+        db.execute(text("DELETE FROM users WHERE id = :user_id"), {"user_id": user_id})
         
-        # 3. Purge all crop profiles tied to this user's farms
-        db.execute(
-            text("""
-                DELETE FROM farm_crops 
-                WHERE farm_id IN (SELECT id FROM farms WHERE user_id = :user_id)
-            """),
-            {"user_id": user_id}
-        )
-        
-        # 4. Purge the farms belonging to this user
-        db.execute(
-            text("DELETE FROM farms WHERE user_id = :user_id"),
-            {"user_id": user_id}
-        )
-        
-        # 5. Finally, safely delete the user record itself now that dependencies are clear
-        db.execute(
-            text("DELETE FROM users WHERE id = :user_id"),
-            {"user_id": user_id}
-        )
-        
-        # Commit all deletions together as a single atomic transaction
+        # Save all actions together as an atomic transaction
         db.commit()
+        print(f"🎉 [SUCCESS] User {user_id} and all related farm systems successfully purged from database.")
         
-        # Stream confirmation log to the dashboard timeline terminal
-        await log_to_admin(f"🗑️ Admin fully purged user ID and all relational dependencies: {user_id}", "LOG")
-        
-        return {"status": "success", "message": "User and all associated farm/chat records purged successfully."}
+        await log_to_admin(f"🗑️ Admin fully purged user ID and all farm components: {user_id}", "LOG")
+        return {"status": "success", "message": "User and linked farms successfully removed."}
         
     except Exception as e:
         db.rollback()
-        logger.error(f"Purge operation aborted: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Database cascade deletion failure: {str(e)}")
+        print(f"❌ [CRITICAL DELETION FAILURE]: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Database constraint block: {str(e)}")
