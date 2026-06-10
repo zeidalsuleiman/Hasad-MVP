@@ -19,7 +19,7 @@
    # Replace the placeholder values with your actual API keys:
 
    OPENWEATHER_API_KEY=your_actual_openweathermap_key
-   ANTHROPIC_API_KEY=your_actual_anthropic_key
+   GROQ_API_KEY=your_actual_groq_key
    ```
 
 ## Environment Variables Explained
@@ -27,11 +27,11 @@
 | Variable | Required | Description | Where to Get |
 |----------|----------|-------------|--------------|
 | `OPENWEATHER_API_KEY` | Yes | Weather data API key | [OpenWeatherMap](https://openweathermap.org/api) |
-| `ANTHROPIC_API_KEY` | Yes* | AI assistant API key | [Anthropic Console](https://console.anthropic.com/) |
+| `GROQ_API_KEY` | Yes* | AI assistant API key | [Groq Console](https://console.groq.com/) |
 | `DATABASE_URL` | No | Database connection (Docker sets this) | - |
 | `JWT_SECRET` | No | JWT signing secret (Docker sets this) | - |
 
-*Required for AI assistant feature. Without it, the assistant will return 503 errors.
+*Required for AI assistant feature (uses Groq's free tier). Without it, the assistant returns 503.
 
 ## Running with Docker
 
@@ -90,7 +90,7 @@ After creating a farm and getting weather, try the assistant at `/api/v1/assista
 - Check backend logs for API errors
 
 ### "AI assistant not working"
-- Verify `ANTHROPIC_API_KEY` is set correctly in backend/.env
+- Verify `GROQ_API_KEY` is set correctly in backend/.env
 - Check backend logs for API errors
 
 ### Frontend can't connect to backend
