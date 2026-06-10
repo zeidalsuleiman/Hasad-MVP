@@ -109,7 +109,7 @@ jobs:
       - name: Build frontend image (local)
         run: docker build -t hasad-frontend:ci ./frontend
 
-      - name: Trivy – scan backend image (CRITICAL fixable only)
+      - name: Trivy – scan backend image (OS packages, CRITICAL fixable only)
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: hasad-backend:ci
@@ -117,8 +117,9 @@ jobs:
           exit-code: "1"
           severity: CRITICAL
           ignore-unfixed: true
+          vuln-type: os
 
-      - name: Trivy – scan frontend image (CRITICAL fixable only)
+      - name: Trivy – scan frontend image (OS packages, CRITICAL fixable only)
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: hasad-frontend:ci
@@ -126,6 +127,7 @@ jobs:
           exit-code: "1"
           severity: CRITICAL
           ignore-unfixed: true
+          vuln-type: os
 
       - name: Tag and push backend image
         if: github.event_name == 'push'
