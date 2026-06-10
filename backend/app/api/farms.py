@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from pydantic import BaseModel
@@ -13,15 +13,18 @@ from app.models.crop import FarmCrop
 from app.services.farm_service import FarmService
 from app.services import crop_service
 from app.api.deps import get_current_user
-from app.api.admin import log_to_admin 
+from app.api.admin import log_to_admin, register_irrigation_session, deregister_irrigation_session
+from app.services.agent_service import auto_close_valves_worker
 
 # Create a single, clean master router
 router = APIRouter()
 
 # Pydantic schema for direct farmer valve control
 class IngestIrrigationToggle(BaseModel):
-    farm_name: str
-    target_state: bool  # True to open valves, False to shut them
+    farm_id: str          # UUID of the farm (preferred; unambiguous)
+    farm_name: str = ""   # kept for telemetry/logging only
+    target_state: bool    # True to open valves, False to shut them
+    duration_minutes: int = 15
 
 
 def _crop_response(crop: FarmCrop) -> CropResponse:
@@ -96,6 +99,57 @@ def delete_farm(
     FarmService.delete_farm(db, farm)
 
 
+# ─── LIVE IRRIGATION STATUS (farmer-accessible) ───────────────────────────────
+
+@router.get("/{farm_id}/irrigation-status")
+def get_farm_irrigation_status(
+    farm_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Returns real-time irrigation status for a single farm.
+
+    Combines the DB valve flag (source of truth) with the in-process session
+    tracker so the farmer's dashboard can display a live countdown without
+    needing admin credentials.
+    """
+    farm = FarmService.get_farm_by_id(db, farm_id)
+    FarmService.check_ownership(farm, str(current_user.id))
+
+    row = db.execute(
+        text("SELECT is_irrigating FROM farms WHERE id = CAST(:fid AS uuid)"),
+        {"fid": farm_id},
+    ).fetchone()
+    is_irrigating = bool(row[0]) if row else False
+
+    if not is_irrigating:
+        return {"is_irrigating": False, "time_left_seconds": 0, "water_left_liters": 0}
+
+    from app.api.admin import _active_sessions, _irrigation_lock
+    from datetime import datetime
+
+    with _irrigation_lock:
+        session = _active_sessions.get(farm_id)
+
+    if session is None:
+        # Valve is open but no timer tracked (e.g. server restarted mid-cycle)
+        return {"is_irrigating": True, "time_left_seconds": None, "water_left_liters": None,
+                "total_duration_seconds": None, "flow_rate_lpm": 50}
+
+    now = datetime.utcnow()
+    time_left = max(0, int((session.end_time - now).total_seconds()))
+    water_left = max(0, int((time_left / 60) * session.flow_rate_lpm))
+
+    return {
+        "is_irrigating":          True,
+        "time_left_seconds":      time_left,
+        "total_duration_seconds": session.total_duration_seconds,
+        "water_left_liters":      water_left,
+        "flow_rate_lpm":          session.flow_rate_lpm,
+    }
+
+
 # ─── CROP PROFILE SUB-ROUTING ENDPOINTS ──────────────────────────────────────
 
 @router.get("/{farm_id}/crop", response_model=CropResponse)
@@ -153,29 +207,52 @@ def update_farm_crop(
 # ─── AUTONOMOUS VALVE DIRECT TOGGLE ROUTE ───────────────────────────────────
 
 @router.post("/toggle-irrigation")
-async def farmer_direct_irrigation(payload: IngestIrrigationToggle, db: Session = Depends(get_db)):
-    """Allows direct farmer execution of hardware valves bypassing admin gates."""
+async def farmer_direct_irrigation(
+    payload: IngestIrrigationToggle,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Allows direct farmer execution of hardware valves with ownership verification."""
     try:
-        state_str = "true" if payload.target_state else "false"
-        log_action = "OPENED VALVES 💧" if payload.target_state else "SHUT VALVES 💤"
-        
-        result = db.execute(
-            text(f"UPDATE farms SET is_irrigating = {state_str} WHERE name = :farm_name"),
-            {"farm_name": payload.farm_name}
+        # Resolve farm by UUID and verify ownership
+        farm = FarmService.get_farm_by_id(db, payload.farm_id)
+        FarmService.check_ownership(farm, str(current_user.id))
+
+        farm_id_str   = str(farm.id)
+        farm_name_str = farm.name
+        state_str     = "true" if payload.target_state else "false"
+        log_action    = "OPENED VALVES 💧" if payload.target_state else "SHUT VALVES 💤"
+
+        db.execute(
+            text(f"UPDATE farms SET is_irrigating = {state_str} WHERE id = CAST(:fid AS uuid)"),
+            {"fid": farm_id_str},
         )
         db.commit()
-        
+
         await log_to_admin(
-            f"🧑‍🌾 Farmer directly {log_action} for farm context: '{payload.farm_name}' (No approval required)", 
-            "LOG"
+            f"🧑‍🌾 Farmer directly {log_action} for farm '{farm_name_str}' (No approval required)",
+            "LOG",
         )
-        
+
+        if payload.target_state:
+            duration_seconds = payload.duration_minutes * 60
+            background_tasks.add_task(
+                auto_close_valves_worker, farm_id_str, farm_name_str, duration_seconds
+            )
+            register_irrigation_session(farm_id_str, farm_name_str, duration_seconds)
+        else:
+            deregister_irrigation_session(farm_id_str)
+
         return {
             "status": "success",
             "current_state": payload.target_state,
-            "message": f"Valves successfully updated for {payload.farm_name}."
+            "auto_shutoff_minutes": payload.duration_minutes if payload.target_state else None,
+            "message": f"Valves successfully updated for {farm_name_str}.",
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to communicate with valve hardware: {str(e)}")

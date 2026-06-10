@@ -4,57 +4,93 @@ import "./styles/theme.css";
 import React, { Suspense, lazy } from "react";
 import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
-import AdminDashboard from './components/AdminDashboard'; 
+import AdminDashboard from "./components/AdminDashboard";
 
-const Welcome = lazy(() => import("./pages/Welcome"));
-const Auth = lazy(() => import("./pages/Auth"));
-const Dashboard = lazy(() => import("./pages/Dashboard"));
-const Farms = lazy(() => import("./pages/Farms"));
-const CreateFarm = lazy(() => import("./pages/CreateFarm"));
+const Welcome        = lazy(() => import("./pages/Welcome"));
+const Auth           = lazy(() => import("./pages/Auth"));
+const Dashboard      = lazy(() => import("./pages/Dashboard"));
+const Farms          = lazy(() => import("./pages/Farms"));
+const CreateFarm     = lazy(() => import("./pages/CreateFarm"));
 const IrrigationDetail = lazy(() => import("./pages/IrrigationDetail"));
-const DiseaseDetail = lazy(() => import("./pages/DiseaseDetail"));
+const DiseaseDetail  = lazy(() => import("./pages/DiseaseDetail"));
+const AdminLogin     = lazy(() => import("./pages/AdminLogin"));
+
+// ── Route guards ──────────────────────────────────────────────────────────────
+
+/** Redirects unauthenticated visitors to /auth. */
+function PrivateRoute({ children }) {
+  const { isAuthenticated, loading } = useAuth();
+  if (loading) return <div style={loadingStyle}>Loading…</div>;
+  return isAuthenticated ? children : <Navigate to="/auth" replace />;
+}
+
+/**
+ * Admin-only guard.
+ * - Unauthenticated  → /admin/login
+ * - Authenticated but role !== 'admin' → /admin/login (403 path)
+ * - Admin  → render children
+ */
+function AdminRoute({ children }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div style={loadingStyle}>Loading…</div>;
+  if (!user || user.role !== "admin") return <Navigate to="/admin/login" replace />;
+  return children;
+}
+
+// ── App shell ─────────────────────────────────────────────────────────────────
 
 function AppContent() {
-  const { isAuthenticated, loading } = useAuth();
-
-  if (loading) {
-    return <div style={loadingStyle}>Loading...</div>;
-  }
+  const { loading } = useAuth();
+  if (loading) return <div style={loadingStyle}>Loading…</div>;
 
   return (
     <Router>
       <Routes>
-        {/* Public landing page — redirects to /dashboard if already logged in */}
-        <Route path="/" element={<Welcome />} />
+        {/* Public routes */}
+        <Route path="/"     element={<Welcome />} />
         <Route path="/auth" element={<Auth />} />
 
-        {/* Protected routes */}
+        {/* Admin auth */}
+        <Route path="/admin/login" element={<AdminLogin />} />
+
+        {/* Admin dashboard — admin role required */}
+        <Route
+          path="/admin"
+          element={
+            <AdminRoute>
+              <AdminDashboard />
+            </AdminRoute>
+          }
+        />
+
+        {/* Farmer protected routes */}
         <Route
           path="/dashboard"
-          element={isAuthenticated ? <Dashboard /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><Dashboard /></PrivateRoute>}
         />
         <Route
           path="/farms"
-          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><Farms /></PrivateRoute>}
         />
         <Route
           path="/farms/new"
-          element={isAuthenticated ? <CreateFarm /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><CreateFarm /></PrivateRoute>}
         />
         <Route
           path="/farms/:farmId"
-          element={isAuthenticated ? <Farms /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><Farms /></PrivateRoute>}
         />
         <Route
           path="/farms/:farmId/irrigation"
-          element={isAuthenticated ? <IrrigationDetail /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><IrrigationDetail /></PrivateRoute>}
         />
         <Route
           path="/farms/:farmId/disease"
-          element={isAuthenticated ? <DiseaseDetail /> : <Navigate to="/auth" replace />}
+          element={<PrivateRoute><DiseaseDetail /></PrivateRoute>}
         />
 
-        <Route path="/admin" element={isAuthenticated ? <AdminDashboard /> : <Navigate to="/auth" replace />} />
+        {/* Catch-all */}
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Router>
   );
@@ -62,7 +98,7 @@ function AppContent() {
 
 export default function App() {
   return (
-    <Suspense fallback={<div style={loadingStyle}>Loading...</div>}>
+    <Suspense fallback={<div style={loadingStyle}>Loading…</div>}>
       <AuthProvider>
         <AppContent />
       </AuthProvider>

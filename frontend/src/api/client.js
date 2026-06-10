@@ -181,6 +181,17 @@ export const api = {
   // Irrigation
   async calculateIrrigation(id) { return request(`/farms/${id}/irrigation/calculate`, { method: "POST" }); },
   async getIrrigationHistory(id, limit = 100) { return request(`/farms/${id}/irrigation/history?limit=${limit}`); },
+  async toggleIrrigation(farmId, farmName, targetState, durationMinutes = 15) {
+    return request("/farms/toggle-irrigation", {
+      method: "POST",
+      body: {
+        farm_id: farmId,
+        farm_name: farmName,
+        target_state: targetState,
+        duration_minutes: durationMinutes,
+      },
+    });
+  },
 
   // Disease risk
   async calculateDiseaseRisk(id) { return request(`/farms/${id}/disease-risk/calculate`, { method: "POST" }); },
@@ -193,10 +204,14 @@ export const api = {
 
   // AI Agent — multi-step ReAct agent with tool use
   // Response: { output: string, farm_id: string, tools_used: string[] }
-  async agentChat(farmId, userInput) {
+  async agentChat(farmId, userInput, conversationHistory = []) {
     return request("/agent/chat", {
       method: "POST",
-      body: { farm_id: farmId, user_input: userInput },
+      body: {
+        farm_id: farmId,
+        user_input: userInput,
+        conversation_history: conversationHistory,
+      },
     });
   },
 

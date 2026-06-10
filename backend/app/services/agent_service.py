@@ -24,8 +24,18 @@ Safe startup
 _build_agent() catches every exception and returns None.
 get_agent_executor() converts None → ValueError → HTTP 503 in the API layer.
 No server crash possible.
+
+Auto-shutoff
+------------
+Every START command spawns auto_close_valves_worker, a long-running asyncio
+coroutine that sleeps for the requested duration and then closes the valves
+automatically.  The agent route is synchronous (runs in a thread pool), so
+the coroutine is submitted to the running event loop via
+asyncio.run_coroutine_threadsafe — the same cross-thread pattern used by
+log_to_dashboard_sync throughout this module.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -33,12 +43,18 @@ from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 
-def log_to_dashboard_sync(message: str, log_type: str = "LOG"):
-    """Safely streams logs from the sync Agent loop to the async Admin Dashboard WebSocket"""
-    import asyncio
+
+# ─── Dashboard log bridge ─────────────────────────────────────────────────────
+
+def log_to_dashboard_sync(message: str, log_type: str = "LOG") -> None:
+    """Stream a log line from the synchronous agent loop to the admin WebSocket."""
     from app.api.admin import log_to_admin
     try:
-        loop = asyncio.get_event_loop()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = asyncio.get_event_loop()
+
         if loop.is_running():
             loop.create_task(log_to_admin(message, log_type))
         else:
@@ -47,8 +63,147 @@ def log_to_dashboard_sync(message: str, log_type: str = "LOG"):
         pass
 
 
-MAX_ITERATIONS = 6
-MODEL_NAME = "llama-3.3-70b-versatile"
+# ─── Auto-shutoff background worker ──────────────────────────────────────────
+
+async def auto_close_valves_worker(
+    farm_id: str,
+    farm_name: str,
+    duration_seconds: int,
+) -> None:
+    """
+    Automatically close irrigation valves after the scheduled cycle completes.
+
+    This coroutine is designed to outlive the HTTP request that spawned it.
+    It acquires its own fresh database session so the request-scoped session
+    can be released normally.
+
+    Sequence
+    --------
+    1. Sleep for ``duration_seconds`` (the full watering cycle).
+    2. Open a new DB session from the session factory.
+    3. Re-read ``is_irrigating``; if it was already stopped manually, exit quietly.
+    4. Execute ``UPDATE farms SET is_irrigating = false`` and commit.
+    5. Broadcast the completion event to the admin dashboard.
+    6. Close the session unconditionally in the finally block.
+    """
+    logger.info(
+        "Auto-shutoff worker started — farm='%s' (id=%s), cycle=%ds",
+        farm_name, farm_id, duration_seconds,
+    )
+
+    try:
+        await asyncio.sleep(duration_seconds)
+    except asyncio.CancelledError:
+        # Task was cancelled externally (e.g. server shutdown) — leave valves as-is.
+        logger.info(
+            "Auto-shutoff task cancelled for farm '%s' — valves left in current state.",
+            farm_name,
+        )
+        return
+
+    from app.database import _get_session_maker
+    from sqlalchemy import text as sa_text
+
+    db = _get_session_maker()()
+    try:
+        # Re-read current state: another action may have already stopped the pump.
+        row = db.execute(
+            sa_text(
+                "SELECT is_irrigating, name FROM farms WHERE id = CAST(:fid AS uuid)"
+            ),
+            {"fid": farm_id},
+        ).fetchone()
+
+        if row is None:
+            logger.warning(
+                "Auto-shutoff: farm id='%s' not found in database — skipping.", farm_id
+            )
+            return
+
+        if not row[0]:  # is_irrigating is already False
+            logger.info(
+                "Auto-shutoff: farm '%s' was already stopped manually — no valve change needed.",
+                farm_name,
+            )
+            return
+
+        db.execute(
+            sa_text("UPDATE farms SET is_irrigating = false WHERE id = CAST(:fid AS uuid)"),
+            {"fid": farm_id},
+        )
+        db.commit()
+
+        # Remove from telemetry tracker now that the valve is physically closed
+        try:
+            from app.api.admin import deregister_irrigation_session
+            deregister_irrigation_session(farm_id)
+        except Exception as _te:
+            logger.warning("Telemetry deregistration failed in worker: %s", _te)
+
+        minutes = duration_seconds // 60
+        shutdown_msg = (
+            f"⏳ SAFETY TIMEOUT: Automated system closed valves for '{farm_name}' "
+            f"after completing its scheduled {minutes}-minute cycle."
+        )
+        logger.info("Auto-shutoff complete — %s", shutdown_msg)
+
+        from app.api.admin import log_to_admin
+        await log_to_admin(shutdown_msg, "LOG")
+
+    except Exception as exc:
+        db.rollback()
+        logger.error(
+            "Auto-shutoff DB error for farm '%s' (id=%s): %s",
+            farm_name, farm_id, exc,
+        )
+    finally:
+        db.close()
+
+
+def _schedule_shutoff_from_sync(
+    farm_id: str,
+    farm_name: str,
+    duration_seconds: int,
+) -> None:
+    """
+    Submit auto_close_valves_worker to the running event loop from a sync thread.
+
+    FastAPI executes synchronous route handlers (and agent invocations) in a
+    thread-pool executor.  asyncio.run_coroutine_threadsafe is the standard
+    cross-thread mechanism for submitting a coroutine to a running event loop
+    without blocking the calling thread.
+    """
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = asyncio.get_event_loop()
+
+        if loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                auto_close_valves_worker(farm_id, farm_name, duration_seconds),
+                loop,
+            )
+            logger.info(
+                "Auto-shutoff scheduled — farm='%s', delay=%ds", farm_name, duration_seconds
+            )
+        else:
+            logger.warning(
+                "No running event loop — auto-shutoff NOT scheduled for farm '%s'.",
+                farm_name,
+            )
+    except Exception as exc:
+        logger.error(
+            "Could not schedule auto-shutoff for farm '%s': %s", farm_name, exc
+        )
+
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+
+MAX_ITERATIONS   = 6
+MODEL_NAME       = "llama-3.3-70b-versatile"
+FALLBACK_MODEL   = "llama-3.1-8b-instant"   # used when primary model fails
+DEFAULT_DURATION = 15  # minutes
 
 # ─── HASAD system context ─────────────────────────────────────────────────────
 
@@ -68,6 +223,8 @@ _SYSTEM_PROMPT = (
     "soil moisture. All three parameters are optional — pass only the values you have "
     "(user-supplied or fetched); omit the rest and the tool will use safe Jordan defaults.\n"
     "  • toggle_irrigation_system     — starts or stops the irrigation system for a farm. "
+    "Accepts an optional duration_minutes (default 15). The system shuts off automatically "
+    "after the specified duration. "
     "⚠ REQUIRES EXPLICIT USER CONSENT BEFORE CALLING. See IRRIGATION ACTUATOR rules below.\n\n"
 
     # ── Workflow ───────────────────────────────────────────────────────────────
@@ -84,27 +241,47 @@ _SYSTEM_PROMPT = (
     "  • General agricultural knowledge, greetings, or anything not needing live data "
     "→ answer directly. Do NOT call any tool.\n\n"
 
+    # ── Context tags injected by the frontend ─────────────────────────────────
+    "CONTEXT TAGS: Every user message includes hidden tags you must read:\n"
+    "  [Active Farm ID: <uuid>]                       — use this as farm_id in all tool calls.\n"
+    "  [Active Farm Name: <name>]                     — display name of the active farm.\n"
+    "  [Current Irrigation Status: ACTIVE/IDLE]       — real-time valve state right now.\n\n"
+    "IRRIGATION STATUS RULES (based on the context tag):\n"
+    "  • Status = ACTIVE (currently irrigating):\n"
+    "    - The system IS already running. Do NOT recommend starting it again.\n"
+    "    - If the user asks to start, tell them irrigation is already active.\n"
+    "    - If the user asks to stop, execute IMMEDIATELY — call toggle_irrigation_system "
+    "with command='STOP' and the farm_id from the context tag. No confirmation needed.\n"
+    "  • Status = IDLE (not irrigating):\n"
+    "    - If the user asks to stop, tell them nothing is currently running.\n"
+    "    - Normal START flow applies (see below).\n\n"
+
     # ── Irrigation actuator permission gate ────────────────────────────────────
-    "IRRIGATION ACTUATOR — MANDATORY PERMISSION GATE:\n"
-    "You are FORBIDDEN from calling toggle_irrigation_system autonomously.\n"
-    "Even if the sensor data and ML model clearly indicate irrigation is needed, "
-    "you MUST follow this exact two-step process:\n\n"
-    "  STEP 1 — EXPLAIN AND ASK:\n"
-    "    After analysing sensor data and/or disease risk, if you determine irrigation "
-    "is necessary, you must:\n"
-    "    a) Explain WHY irrigation is needed (cite the specific readings: ET₀, soil "
-    "moisture deficit, temperature, crop stage, risk level, etc.).\n"
-    "    b) End your message with this exact question: "
+    "IRRIGATION ACTUATOR RULES:\n\n"
+    "STOPPING (command = STOP):\n"
+    "  When the user says 'stop', 'turn off', 'halt', 'shut down the irrigation', or any "
+    "clear stop intent — call toggle_irrigation_system(farm_id=<id>, command='STOP') "
+    "IMMEDIATELY. Do NOT ask for confirmation. Stopping is safe.\n\n"
+    "STARTING (command = START):\n"
+    "  You MUST use a two-step process:\n"
+    "  STEP 1 — Explain and ask: after analysing sensor data, explain WHY irrigation is "
+    "needed (cite ET₀, soil moisture, temperature, crop stage). End with EXACTLY: "
     "'I recommend starting the irrigation. Should I proceed?'\n"
-    "    Do NOT call toggle_irrigation_system in this turn.\n\n"
-    "  STEP 2 — CONSENT CHECK (treat the user reply as an Observation):\n"
-    "    The user's next message is an Observation that either grants or denies consent.\n"
-    "    • If the user's message is 'Yes', 'Proceed', 'Approved', 'نعم', 'تفضل', "
-    "or any clear affirmative → ONLY THEN call toggle_irrigation_system.\n"
-    "    • If the user's message is anything else (question, hesitation, 'No', 'Wait') "
-    "→ do NOT call the tool; respond accordingly.\n\n"
-    "    This two-step gate applies to STOP commands as well: explain why stopping "
-    "is appropriate, ask 'Should I stop the irrigation?', then wait for consent.\n\n"
+    "  Do NOT call toggle_irrigation_system in STEP 1.\n\n"
+    "  STEP 2 — Execute on consent: if the conversation history shows you already asked "
+    "'Should I proceed?' AND the user's current message is any affirmative "
+    "('yes', 'ok', 'go', 'proceed', 'start it', 'نعم', 'تفضل', 'شغّل') — "
+    "IMMEDIATELY call toggle_irrigation_system(farm_id=<id>, command='START', "
+    "duration_minutes=<user value or 15>). Do NOT explain again, do NOT ask again.\n"
+    "  If the user says 'No', 'Wait', or asks a question — do NOT call the tool.\n\n"
+    "RESOLVING 'yes' / SHORT AFFIRMATIVES:\n"
+    "  When the user sends a short reply like 'yes', 'ok', 'go ahead' — look at the "
+    "conversation history to determine what they are confirming:\n"
+    "  • If the previous assistant message asked 'Should I proceed?' about starting "
+    "irrigation → call toggle_irrigation_system(command='START').\n"
+    "  • If the previous assistant message asked about stopping → call "
+    "toggle_irrigation_system(command='STOP').\n"
+    "  Always extract the farm_id from the [Active Farm ID: ...] context tag.\n\n"
 
     # ── Crop reference table ───────────────────────────────────────────────────
     "REFERENCE — Optimal ranges for Jordanian crops:\n"
@@ -236,8 +413,9 @@ _GROQ_TOOLS = [
         "function": {
             "name": "toggle_irrigation_system",
             "description": (
-                "Starts or stops the physical irrigation system for a farm by updating its "
-                "irrigation_status in the database. "
+                "Starts or stops the physical irrigation system for a farm. "
+                "When started, the system runs for the specified duration and then shuts "
+                "off automatically — no manual stop is required for normal cycles. "
                 "⚠ CRITICAL: This tool modifies real farm equipment state. "
                 "You MUST NOT call this tool unless the user's most recent message explicitly "
                 "grants consent ('Yes', 'Proceed', 'Approved', or equivalent affirmative)."
@@ -254,6 +432,14 @@ _GROQ_TOOLS = [
                         "enum": ["START", "STOP"],
                         "description": "'START' to activate irrigation, 'STOP' to deactivate it.",
                     },
+                    "duration_minutes": {
+                        "type": "integer",
+                        "description": (
+                            "How long to run the irrigation cycle in minutes before the "
+                            "system automatically closes the valves. Only meaningful for "
+                            "START commands. Defaults to 15 if the user did not specify."
+                        ),
+                    },
                 },
                 "required": ["farm_id", "command"],
             },
@@ -269,7 +455,6 @@ class GroqAgentExecutor:
         from groq import Groq
         self._client = Groq(api_key=groq_api_key)
 
-    # ------------------------------------------------------------------
     def _call_tool(self, name: str, args: dict) -> str:
         """Execute an agent tool and return a JSON string."""
         from app.ml.agent_tools import (
@@ -278,37 +463,97 @@ class GroqAgentExecutor:
             predict_disease_risk,
         )
 
-        # ─── NATIVE ORM SERVICE LAYER INTEGRATION ────────────────────────────
+        # ─── IRRIGATION ACTUATOR ─────────────────────────────────────────────
         if name == "toggle_irrigation_system":
-            from app.database import get_db
-            from app.services.farm_service import FarmService
-            
-            try:
-                db_generator = get_db()
-                db = next(db_generator)
-                
-                target_uuid = args.get("farm_id")
-                cmd = args.get("command", "START")
-                is_active = (cmd == "START")
-                
-                # Fetch the database tracked row model instance directly
-                farm = FarmService.get_farm_by_id(db, str(target_uuid))
-                if farm:
-                    # Update row using the ORM to correctly parse UUID parameters
-                    farm.is_irrigating = is_active
-                    db.commit()
-                    log_to_dashboard_sync(f"💧 Direct Action: Flipped valve state to {is_active} for farm: '{farm.name}'", "LOG")
-                    return json.dumps({"status": "success", "message": f"Farm database row '{farm.name}' updated successfully to {cmd}."})
-                else:
-                    return json.dumps({"error": f"Farm UUID match anomaly: {target_uuid} not found."})
-                
-            except Exception as db_err:
-                return json.dumps({"error": f"ORM interaction failure: {str(db_err)}"})
+            from app.database import _get_session_maker
+            from sqlalchemy import text as sa_text
 
+            target_farm_id = str(args.get("farm_id", "")).strip()
+            cmd            = str(args.get("command", "START")).strip().upper()
+            duration_mins  = int(args.get("duration_minutes") or DEFAULT_DURATION)
+
+            if cmd not in ("START", "STOP"):
+                return json.dumps({"error": f"Invalid command '{cmd}'. Must be START or STOP."})
+
+            is_active = cmd == "START"
+
+            db = _get_session_maker()()
+            try:
+                # Validate the farm UUID and retrieve the name for logging.
+                row = db.execute(
+                    sa_text(
+                        "SELECT id, name, is_irrigating FROM farms WHERE id = CAST(:fid AS uuid)"
+                    ),
+                    {"fid": target_farm_id},
+                ).fetchone()
+
+                if row is None:
+                    return json.dumps({"error": f"Farm '{target_farm_id}' not found."})
+
+                db_farm_id   = str(row[0])
+                db_farm_name = str(row[1])
+
+                db.execute(
+                    sa_text("UPDATE farms SET is_irrigating = :state WHERE id = CAST(:fid AS uuid)"),
+                    {"state": is_active, "fid": db_farm_id},
+                )
+                db.commit()
+
+            except Exception as exc:
+                db.rollback()
+                logger.error("toggle_irrigation DB error (farm=%s): %s", target_farm_id, exc)
+                return json.dumps({"error": f"Database error: {exc}"})
+            finally:
+                db.close()
+
+            log_to_dashboard_sync(
+                f"💧 Agent action: irrigation {'STARTED' if is_active else 'STOPPED'} "
+                f"for farm '{db_farm_name}'",
+                "LOG",
+            )
+
+            if is_active:
+                duration_secs = duration_mins * 60
+                _schedule_shutoff_from_sync(db_farm_id, db_farm_name, duration_secs)
+                log_to_dashboard_sync(
+                    f"⏱ Auto-shutoff scheduled for '{db_farm_name}' in {duration_mins} minute(s).",
+                    "LOG",
+                )
+                # Register in live telemetry tracker
+                try:
+                    from app.api.admin import register_irrigation_session
+                    register_irrigation_session(db_farm_id, db_farm_name, duration_secs)
+                except Exception as _te:
+                    logger.warning("Telemetry registration failed: %s", _te)
+                return json.dumps({
+                    "status":           "success",
+                    "farm_name":        db_farm_name,
+                    "irrigation_state": True,
+                    "message": (
+                        f"Irrigation STARTED for '{db_farm_name}'. "
+                        f"System will auto-close valves after {duration_mins} minute(s)."
+                    ),
+                    "duration_minutes": duration_mins,
+                })
+            else:
+                # Deregister from live telemetry tracker
+                try:
+                    from app.api.admin import deregister_irrigation_session
+                    deregister_irrigation_session(db_farm_id)
+                except Exception as _te:
+                    logger.warning("Telemetry deregistration failed: %s", _te)
+                return json.dumps({
+                    "status":           "success",
+                    "farm_name":        db_farm_name,
+                    "irrigation_state": False,
+                    "message":          f"Irrigation STOPPED for '{db_farm_name}'.",
+                })
+
+        # ─── OTHER TOOLS ─────────────────────────────────────────────────────
         tool_map = {
-            "fetch_latest_sensor_data":  fetch_latest_sensor_data,
-            "list_user_farms":           list_user_farms,
-            "predict_disease_risk":      predict_disease_risk,
+            "fetch_latest_sensor_data": fetch_latest_sensor_data,
+            "list_user_farms":          list_user_farms,
+            "predict_disease_risk":     predict_disease_risk,
         }
         tool = tool_map.get(name)
         if tool is None:
@@ -319,23 +564,73 @@ class GroqAgentExecutor:
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
-    # ------------------------------------------------------------------
     def invoke(self, inputs: dict) -> dict:
-        messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user",   "content": inputs.get("input", "")},
+        messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
+
+        # Inject prior conversation turns — validate ordering so Groq doesn't
+        # reject with "first message must be user" or "consecutive same role".
+        raw_history = [
+            h for h in inputs.get("history", [])
+            if h.get("role") in ("user", "assistant") and h.get("content")
         ]
+        # Drop leading assistant turns (history must start with user after system)
+        while raw_history and raw_history[0].get("role") != "user":
+            raw_history = raw_history[1:]
+        # Append history, skipping any consecutive same-role messages
+        for hist in raw_history:
+            if messages[-1].get("role") == hist["role"]:
+                continue
+            messages.append({"role": hist["role"], "content": str(hist["content"])})
+
+        # Ensure the final turn before the new user message is not also user
+        current_input = inputs.get("input", "")
+        if messages[-1].get("role") == "user":
+            # Merge into the last user turn instead of creating two consecutive user messages
+            messages[-1]["content"] = messages[-1]["content"] + "\n\n" + current_input
+        else:
+            messages.append({"role": "user", "content": current_input})
+
         intermediate_steps = []
 
         for _iteration in range(MAX_ITERATIONS):
-            response = self._client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=messages,
-                tools=_GROQ_TOOLS,
-                tool_choice="auto",
-                temperature=0,
-                max_tokens=1536,
-            )
+            try:
+                response = self._client.chat.completions.create(
+                    model=MODEL_NAME,
+                    messages=messages,
+                    tools=_GROQ_TOOLS,
+                    tool_choice="auto",
+                    temperature=0,
+                    max_tokens=2048,
+                )
+            except Exception as api_exc:
+                err_str = str(api_exc)
+                logger.error(
+                    "Groq API error (model=%s iteration=%d): %s",
+                    MODEL_NAME, _iteration, err_str,
+                )
+                # Retry with a lighter fallback model using only system + current input
+                # (no history) so a bad sequence can never cause the fallback to fail too.
+                try:
+                    safe_messages = [
+                        {"role": "system", "content": _SYSTEM_PROMPT},
+                        {"role": "user",   "content": current_input},
+                    ]
+                    fallback = self._client.chat.completions.create(
+                        model=FALLBACK_MODEL,
+                        messages=safe_messages,
+                        temperature=0,
+                        max_tokens=1024,
+                    )
+                    fallback_text = (fallback.choices[0].message.content or "").strip()
+                    if fallback_text:
+                        logger.info("Fallback model succeeded for this request.")
+                        return {"output": fallback_text, "intermediate_steps": intermediate_steps}
+                except Exception as fb_exc:
+                    logger.error("Fallback model (%s) also failed: %s", FALLBACK_MODEL, fb_exc)
+                return {
+                    "output": "I'm having trouble reaching the AI service right now. Please try again in a moment.",
+                    "intermediate_steps": intermediate_steps,
+                }
 
             msg = response.choices[0].message
 
@@ -347,7 +642,7 @@ class GroqAgentExecutor:
             if msg.tool_calls:
                 assistant_entry["tool_calls"] = [
                     {
-                        "id":      tc.id,
+                        "id":       tc.id,
                         "type":     "function",
                         "function": {
                             "name":      tc.function.name,
@@ -360,7 +655,9 @@ class GroqAgentExecutor:
 
             # ── No tool calls → final answer ──────────────────────────────
             if not msg.tool_calls:
-                log_to_dashboard_sync("📝 Agent finalized reasoning and replied to farmer.", "LOG")
+                log_to_dashboard_sync(
+                    "📝 Agent finalized reasoning and replied to farmer.", "LOG"
+                )
                 return {
                     "output":             msg.content or "",
                     "intermediate_steps": intermediate_steps,
@@ -374,21 +671,29 @@ class GroqAgentExecutor:
                 except (json.JSONDecodeError, TypeError):
                     fn_args = {}
 
-                # Log tool choices to the dashboard
                 log_to_dashboard_sync(f"🤖 Agent invoking tool: '{fn_name}'", "LOG")
                 if fn_args:
-                    log_to_dashboard_sync(f"📊 Parameters passed: {json.dumps(fn_args)}", "LOG")
+                    log_to_dashboard_sync(
+                        f"📊 Parameters passed: {json.dumps(fn_args)}", "LOG"
+                    )
 
                 if fn_name == "toggle_irrigation_system":
-                    cmd_state = fn_args.get('command', 'START')
-                    log_action = "OPEN VALVES 💧" if cmd_state == "START" else "SHUT VALVES 💤"
-                    log_to_dashboard_sync(f"⚡ DIRECT AUTONOMY: AI Agent executing hardware command '{log_action}' following farmer authorization context.", "LOG")
+                    cmd_label = (
+                        "OPEN VALVES 💧"
+                        if fn_args.get("command") == "START"
+                        else "SHUT VALVES 💤"
+                    )
+                    log_to_dashboard_sync(
+                        f"⚡ Agent executing hardware command '{cmd_label}' "
+                        f"following farmer authorization.",
+                        "LOG",
+                    )
 
-                # Execute regular tools (and now irrigation system) directly on the DB!
                 observation = self._call_tool(fn_name, fn_args)
 
-                # Send observation outputs back to the log screen
-                log_to_dashboard_sync(f"🔍 Tool '{fn_name}' returned observations successfully.", "LOG")
+                log_to_dashboard_sync(
+                    f"🔍 Tool '{fn_name}' returned observations successfully.", "LOG"
+                )
 
                 intermediate_steps.append(
                     (SimpleNamespace(tool=fn_name), observation)
@@ -400,10 +705,11 @@ class GroqAgentExecutor:
                     "content":      str(observation),
                 })
 
-        # Max iterations reached — return whatever the last assistant said
+        # Max iterations reached
         last = next(
             (m["content"] for m in reversed(messages) if m.get("role") == "assistant"),
-            "I reached the maximum reasoning steps without a conclusive answer. Please try rephrasing your question.",
+            "I reached the maximum reasoning steps without a conclusive answer. "
+            "Please try rephrasing your question.",
         )
         return {"output": last, "intermediate_steps": intermediate_steps}
 

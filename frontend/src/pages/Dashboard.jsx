@@ -1,8 +1,31 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useAuth } from "../contexts/AuthContext";
 import { PageHeader, BrandLogo, HBtn } from "../components/PageHeader";
+
+const _DASH_KEYFRAMES = `
+@keyframes irr-ping  { 0% { transform:scale(1); opacity:.7; } 100% { transform:scale(2.2); opacity:0; } }
+@keyframes irr-shine { 0% { transform:translateX(-100%); } 100% { transform:translateX(500%); } }
+@keyframes irr-drip  { 0%,100% { transform:translateY(0); } 50% { transform:translateY(2px) scale(.97); } }
+@keyframes valve-on-pulse  { 0%,100% { box-shadow: 0 0 0 0 rgba(15,118,110,0.45); } 60% { box-shadow: 0 0 0 9px rgba(15,118,110,0); } }
+@keyframes valve-dot-blink { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+`;
+let _irrKfInjected = false;
+function injectIrrKeyframes() {
+  if (_irrKfInjected || typeof document === "undefined") return;
+  const el = document.createElement("style"); el.textContent = _DASH_KEYFRAMES;
+  document.head.appendChild(el); _irrKfInjected = true;
+}
+
+const BASE_URL = (
+  process.env.REACT_APP_API_BASE ||
+  `${window.location.protocol}//${window.location.hostname}:8000`
+).replace(/\/$/, "");
+
+function fmtCountdown(secs) {
+  return `${String(Math.floor(secs / 60)).padStart(2, "0")}:${String(secs % 60).padStart(2, "0")}`;
+}
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
 const IconSend = () => (
@@ -68,6 +91,14 @@ export default function Dashboard() {
   const [disease, setDisease]       = useState(null);
   const [runningIrr, setRunningIrr] = useState(false);
   const [runningDis, setRunningDis] = useState(false);
+  const [togglingIrr, setTogglingIrr] = useState(false);
+  const [valveErr, setValveErr]       = useState("");
+
+  // Live irrigation status for the active farm
+  const [irrigationStatus, setIrrigationStatus] = useState(null);
+  // endTimeMs — derived once from server time_left_seconds; countdown uses nowMs
+  const [irrEndTimeMs, setIrrEndTimeMs]         = useState(null);
+  const [irrNowMs, setIrrNowMs]                 = useState(Date.now());
 
   // Chat sessions
   const [sessions, setSessions]               = useState([]);
@@ -93,6 +124,7 @@ export default function Dashboard() {
     loadIrrigationHistory(selectedFarm.id);
     loadDiseaseHistory(selectedFarm.id);
     setChatErr("");
+    setValveErr("");
     setActiveSession(null);
     setMessages([]);
     setSessions([]);
@@ -114,6 +146,41 @@ export default function Dashboard() {
     document.addEventListener("mousedown", handleOutsideClick);
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
+
+  // ── Inject keyframes once ─────────────────────────────────────────────────
+  useEffect(() => { injectIrrKeyframes(); }, []);
+
+  // ── 1-second tick for irrigation countdown ────────────────────────────────
+  useEffect(() => {
+    const id = setInterval(() => setIrrNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // ── Poll irrigation status every 10 s when a farm is selected ────────────
+  const fetchIrrigationStatus = useCallback(async (farmId) => {
+    if (!farmId) return;
+    try {
+      const token = localStorage.getItem("hasad_token") ?? "";
+      const res = await fetch(`${BASE_URL}/api/v1/farms/${farmId}/irrigation-status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setIrrigationStatus(data);
+      if (data.is_irrigating && data.time_left_seconds != null) {
+        setIrrEndTimeMs(Date.now() + data.time_left_seconds * 1000);
+      } else {
+        setIrrEndTimeMs(null);
+      }
+    } catch { /* silent — never crash the dashboard */ }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedFarm?.id) return;
+    fetchIrrigationStatus(selectedFarm.id);
+    const id = setInterval(() => fetchIrrigationStatus(selectedFarm.id), 10_000);
+    return () => clearInterval(id);
+  }, [selectedFarm?.id, fetchIrrigationStatus]);
 
   // ── Data loaders ─────────────────────────────────────────────────────────
   async function loadFarms() {
@@ -165,6 +232,24 @@ export default function Dashboard() {
       setIrrigation(result);
     } catch (e) { console.error(e); }
     finally { setRunningIrr(false); }
+  }
+
+  async function handleToggleIrrigation(targetState) {
+    if (!selectedFarm) return;
+    setValveErr("");
+    // Optimistic update — flip UI immediately so the farmer sees instant feedback
+    setIrrigationStatus(prev => prev ? { ...prev, is_irrigating: targetState } : prev);
+    if (!targetState) setIrrEndTimeMs(null);
+    setTogglingIrr(true);
+    try {
+      await api.toggleIrrigation(selectedFarm.id, selectedFarm.name, targetState, 15);
+      // Sync authoritative state from server after DB write
+      await fetchIrrigationStatus(selectedFarm.id);
+    } catch (e) {
+      // Revert optimistic update and surface the error to the farmer
+      setIrrigationStatus(prev => prev ? { ...prev, is_irrigating: !targetState } : prev);
+      setValveErr(e?.message || "Valve command failed. Please try again.");
+    } finally { setTogglingIrr(false); }
   }
 
   async function runDisease() {
@@ -265,8 +350,23 @@ export default function Dashboard() {
     const userBubble = { id: "__opt__", role: "user", content: text, created_at: new Date().toISOString() };
     setMessages(prev => [...prev, userBubble, { id: "__thinking__", role: "thinking" }]);
 
+    // Build conversation history: last 6 messages (3 turns each direction) so the
+    // agent can resolve "yes" / "no" back to the action it proposed in a prior turn.
+    const history = messages
+      .filter(m => (m.role === "user" || m.role === "assistant") && m.content && !m.id?.startsWith("__"))
+      .slice(-6)
+      .map(m => ({ role: m.role, content: m.content }));
+
+    // Inject live irrigation state so the agent never recommends starting when
+    // already running, and stops immediately when asked.
+    const irrStatusLabel = irrigationStatus?.is_irrigating
+      ? "ACTIVE (currently irrigating)"
+      : "IDLE (not irrigating)";
+
+    const agentInput = `${text}\n\n[Active Farm ID: ${selectedFarm.id}][Active Farm Name: ${selectedFarm.name}][Current Irrigation Status: ${irrStatusLabel}]`;
+
     try {
-      const res = await api.agentChat(selectedFarm.id, text);
+      const res = await api.agentChat(selectedFarm.id, agentInput, history);
 
       const agentBubble = {
         id: "agent_" + Date.now(),
@@ -426,6 +526,137 @@ export default function Dashboard() {
                   </span>
                 )}
               </div>
+            )}
+
+            {/* ── Live Irrigation Status Strip ── */}
+            {irrigationStatus && (
+              irrigationStatus.is_irrigating ? (() => {
+                const timeLeft = irrEndTimeMs
+                  ? Math.max(0, Math.floor((irrEndTimeMs - irrNowMs) / 1000))
+                  : irrigationStatus.time_left_seconds ?? null;
+                const total    = irrigationStatus.total_duration_seconds ?? null;
+                const waterLeft = irrEndTimeMs && timeLeft != null
+                  ? Math.max(0, Math.floor((timeLeft / 60) * (irrigationStatus.flow_rate_lpm ?? 50)))
+                  : irrigationStatus.water_left_liters ?? null;
+                const pct = (total && timeLeft != null)
+                  ? Math.min(100, Math.round(((total - timeLeft) / total) * 100))
+                  : null;
+                const almostDone = timeLeft != null && timeLeft > 0 && timeLeft <= 60;
+                const noTimer    = timeLeft == null;
+
+                return (
+                  <div style={S.irrStrip}>
+                    {/* Animated background shimmer */}
+                    <div style={S.irrStripShimmer} />
+
+                    {/* Left — pulsing drop icon + labels */}
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                      <div style={{ position: "relative", width: 34, height: 34, flexShrink: 0 }}>
+                        <span style={S.irrPingRing} />
+                        <div style={S.irrDropCircle}>
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="#0F766E" stroke="#0F766E"
+                            strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
+                            style={{ animation: "irr-drip 1.6s ease-in-out infinite" }}
+                          >
+                            <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                          </svg>
+                        </div>
+                      </div>
+                      <div>
+                        <p style={S.irrStripLabel}>Active Irrigation</p>
+                        <p style={S.irrStripFarm}>{selectedFarm?.name}</p>
+                      </div>
+                    </div>
+
+                    {/* Divider */}
+                    <div style={S.irrDivider} />
+
+                    {/* Center — countdown */}
+                    <div style={{ textAlign: "center", flexShrink: 0 }}>
+                      <p style={{
+                        ...S.irrBigNum,
+                        color: almostDone ? "#D97706" : "#0F766E",
+                      }}>
+                        {noTimer ? "—" : fmtCountdown(timeLeft)}
+                      </p>
+                      <p style={S.irrMetaLabel}>Time Remaining</p>
+                    </div>
+
+                    {/* Divider */}
+                    <div style={S.irrDivider} />
+
+                    {/* Right of center — water meter */}
+                    <div style={{ textAlign: "center", flexShrink: 0 }}>
+                      <p style={{ ...S.irrBigNum, fontSize: 18, color: "#0369A1" }}>
+                        {waterLeft != null ? `${waterLeft.toLocaleString()} L` : "—"}
+                      </p>
+                      <p style={S.irrMetaLabel}>Water Remaining</p>
+                    </div>
+
+                    {/* Right — progress bar (grows to fill space) */}
+                    {pct != null && (
+                      <div style={{ flex: 1, minWidth: 80 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                          <span style={S.irrMetaLabel}>Cycle Progress</span>
+                          <span style={{ ...S.irrMetaLabel, fontWeight: 700, color: almostDone ? "#D97706" : "#0F766E" }}>
+                            {pct}%
+                          </span>
+                        </div>
+                        <div style={S.irrTrack}>
+                          <div style={{
+                            ...S.irrFill,
+                            width: `${pct}%`,
+                            background: almostDone
+                              ? "linear-gradient(90deg, #F59E0B, #FBBF24)"
+                              : "linear-gradient(90deg, #0F766E, #0EA5E9)",
+                            transition: "width 1s linear",
+                          }} />
+                          <div style={S.irrTrackShimmer} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })() : (
+                <div style={S.irrIdleStrip}>
+                  {/* Left — static drop icon + labels */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                    <div style={S.irrIdleCircle}>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="#94A3B8" stroke="#94A3B8"
+                        strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
+                      >
+                        <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                      </svg>
+                    </div>
+                    <div>
+                      <p style={S.irrIdleTopLabel}>Irrigation Status</p>
+                      <p style={S.irrIdleFarm}>{selectedFarm?.name}</p>
+                    </div>
+                  </div>
+
+                  {/* Divider */}
+                  <div style={S.irrIdleDivider} />
+
+                  {/* Status badge */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <span style={S.irrIdleDot} />
+                    <span style={S.irrIdleBadge}>Idle — Not Active</span>
+                  </div>
+
+                  {/* Divider */}
+                  <div style={S.irrIdleDivider} />
+
+                  {/* Last recommendation */}
+                  <div style={{ flexShrink: 0 }}>
+                    <p style={{ ...S.irrIdleTopLabel, marginBottom: 2 }}>Last Recommendation</p>
+                    <p style={S.irrIdleValue}>
+                      {irrigation?.net_irrigation_mm != null
+                        ? `${irrigation.net_irrigation_mm.toFixed(1)} mm needed`
+                        : "No data yet"}
+                    </p>
+                  </div>
+                </div>
+              )
             )}
 
             {/* ── AI Assistant Card ── */}
@@ -598,12 +829,12 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {/* ── Irrigation + Disease cards (bottom row, 2 columns) ── */}
+            {/* ── Three bottom cards: Calculate Irrigation | Irrigation Control | Disease Risk ── */}
             <div style={S.dataRow}>
-              {/* Irrigation */}
+              {/* Calculate Irrigation */}
               <div style={S.dataCard}>
                 <div style={S.dataCardHead}>
-                  <span style={S.dataCardTitle}>Irrigation</span>
+                  <span style={S.dataCardTitle}>Calculate Irrigation</span>
                   {irrigation && (
                     <button style={S.refreshBtn} onClick={runIrrigation} disabled={runningIrr} title="Recalculate">
                       {runningIrr ? "…" : "↻"}
@@ -633,6 +864,118 @@ export default function Dashboard() {
                     </button>
                   </div>
                 )}
+              </div>
+
+              {/* Manual Valve Control */}
+              <div style={S.valveCard}>
+                {/* Header row */}
+                <div style={S.dataCardHead}>
+                  <span style={S.dataCardTitle}>Manual Valve Control</span>
+                  {/* Live status badge */}
+                  {irrigationStatus ? (
+                    <span style={{
+                      display: "inline-flex", alignItems: "center", gap: 5,
+                      padding: "3px 10px", borderRadius: 20, fontSize: 11, fontWeight: 700,
+                      background: irrigationStatus.is_irrigating ? "#DCFCE7" : "#F1F5F9",
+                      color:      irrigationStatus.is_irrigating ? "#15803D" : "#64748B",
+                      border:     irrigationStatus.is_irrigating ? "1px solid #86EFAC" : "1px solid #E2E8F0",
+                    }}>
+                      <span style={{
+                        display: "inline-block", width: 6, height: 6, borderRadius: "50%",
+                        background: irrigationStatus.is_irrigating ? "#16A34A" : "#94A3B8",
+                        animation:  irrigationStatus.is_irrigating ? "valve-dot-blink 1.6s ease-in-out infinite" : "none",
+                      }} />
+                      {irrigationStatus.is_irrigating ? "Active" : "Idle"}
+                    </span>
+                  ) : (
+                    <span style={{ fontSize: 11, color: "#94A3B8", fontStyle: "italic" }}>—</span>
+                  )}
+                </div>
+
+                {/* Button pair */}
+                <div style={S.valveBtnRow}>
+                  {/* ── Turn On ── */}
+                  <button
+                    style={{
+                      ...S.valveBtnBase,
+                      flex: 1,
+                      background: irrigationStatus?.is_irrigating
+                        ? "linear-gradient(135deg, #0F766E 0%, #0EA5E9 100%)"
+                        : "linear-gradient(135deg, #0F766E 0%, #0EA5E9 100%)",
+                      color: "white",
+                      border: "none",
+                      opacity: togglingIrr ? 0.65 : irrigationStatus?.is_irrigating ? 1 : 0.92,
+                      animation: irrigationStatus?.is_irrigating ? "valve-on-pulse 2s ease-in-out infinite" : "none",
+                      boxShadow: irrigationStatus?.is_irrigating
+                        ? "0 4px 14px rgba(15,118,110,0.45)"
+                        : "0 2px 8px rgba(15,118,110,0.20)",
+                      cursor: (togglingIrr || irrigationStatus?.is_irrigating) ? "not-allowed" : "pointer",
+                    }}
+                    onClick={() => handleToggleIrrigation(true)}
+                    disabled={togglingIrr || irrigationStatus?.is_irrigating || !irrigationStatus}
+                    title="Open valves and start irrigation cycle"
+                  >
+                    <span style={S.valveBtnIcon}>
+                      {/* Droplet icon */}
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                        <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
+                      </svg>
+                    </span>
+                    <span style={S.valveBtnLabel}>
+                      {togglingIrr && irrigationStatus?.is_irrigating === false
+                        ? "Starting…"
+                        : "Turn On"}
+                    </span>
+                    {irrigationStatus?.is_irrigating && (
+                      <span style={S.valveActivePip} />
+                    )}
+                  </button>
+
+                  {/* ── Turn Off ── */}
+                  <button
+                    style={{
+                      ...S.valveBtnBase,
+                      flex: 1,
+                      background:   irrigationStatus?.is_irrigating ? "#FEF2F2" : "transparent",
+                      color:        irrigationStatus?.is_irrigating ? "#B91C1C" : "#94A3B8",
+                      border:       irrigationStatus?.is_irrigating ? "1.5px solid #FCA5A5" : "1.5px solid #E2E8F0",
+                      boxShadow:    irrigationStatus?.is_irrigating ? "0 2px 8px rgba(185,28,28,0.12)" : "none",
+                      cursor: (togglingIrr || !irrigationStatus?.is_irrigating) ? "not-allowed" : "pointer",
+                      opacity: togglingIrr ? 0.65 : !irrigationStatus?.is_irrigating ? 0.45 : 1,
+                    }}
+                    onClick={() => handleToggleIrrigation(false)}
+                    disabled={togglingIrr || !irrigationStatus?.is_irrigating || !irrigationStatus}
+                    title="Close valves and stop irrigation cycle"
+                  >
+                    <span style={S.valveBtnIcon}>
+                      {/* Stop / power icon */}
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
+                      >
+                        <circle cx="12" cy="12" r="9" />
+                        <line x1="12" y1="8" x2="12" y2="12" />
+                        <line x1="12" y1="15.5" x2="12" y2="16" />
+                      </svg>
+                    </span>
+                    <span style={S.valveBtnLabel}>
+                      {togglingIrr && irrigationStatus?.is_irrigating === true
+                        ? "Stopping…"
+                        : "Turn Off"}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Error feedback */}
+                {valveErr && (
+                  <p style={S.valveErrNote}>{valveErr}</p>
+                )}
+
+                {/* Footer note */}
+                <p style={S.valveFootNote}>
+                  {irrigationStatus?.is_irrigating
+                    ? "Valves open — auto-shutoff active"
+                    : "15 min auto-shutoff when started"}
+                </p>
               </div>
 
               {/* Disease Risk */}
@@ -807,7 +1150,7 @@ const S = {
   spinner:   { width: 16, height: 16, border: "2px solid rgba(255,255,255,0.3)", borderTop: "2px solid white", borderRadius: "50%", animation: "spin 0.8s linear infinite" },
 
   // Two data cards (bottom row)
-  dataRow: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, flexShrink: 0 },
+  dataRow: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, flexShrink: 0 },
   dataCard: { background: "white", border: "1px solid rgba(0,0,0,0.08)", borderRadius: 12, padding: "14px 16px", display: "flex", flexDirection: "column", gap: 8 },
   dataCardHead:  { display: "flex", justifyContent: "space-between", alignItems: "center" },
   dataCardTitle: { fontSize: 12, fontWeight: 700, color: "rgba(0,0,0,0.5)", textTransform: "uppercase", letterSpacing: "0.5px" },
@@ -825,6 +1168,160 @@ const S = {
   firstTimeState: { display: "flex", flexDirection: "column", gap: 10, flex: 1 },
   firstTimeText:  { fontSize: 12, color: "rgba(0,0,0,0.4)", fontStyle: "italic" },
   calcBtn:        { alignSelf: "flex-start", padding: "7px 16px", borderRadius: 8, border: 0, cursor: "pointer", background: "#0F766E", color: "white", fontWeight: 700, fontSize: 13 },
+
+  // ── Live irrigation status strip ───────────────────────────────────────────
+  irrStrip: {
+    position: "relative", overflow: "hidden",
+    display: "flex", alignItems: "center", gap: 16, flexShrink: 0,
+    background: "linear-gradient(135deg, #F0FDF4 0%, #E0F2FE 100%)",
+    border: "1.5px solid #BBF7D0",
+    borderRadius: 12, padding: "10px 16px",
+    boxShadow: "0 2px 12px rgba(15,118,110,0.10), inset 0 1px 0 rgba(255,255,255,0.7)",
+  },
+  irrStripShimmer: {
+    position: "absolute", inset: 0, pointerEvents: "none",
+    background: "linear-gradient(90deg, transparent 30%, rgba(255,255,255,0.45) 50%, transparent 70%)",
+    animation: "irr-shine 4s linear infinite",
+  },
+  irrPingRing: {
+    position: "absolute", inset: 0, borderRadius: "50%",
+    background: "rgba(15,118,110,0.2)",
+    animation: "irr-ping 1.8s ease-out infinite",
+  },
+  irrDropCircle: {
+    position: "relative", width: 34, height: 34, borderRadius: "50%",
+    background: "white", border: "1.5px solid rgba(15,118,110,0.3)",
+    boxShadow: "0 2px 8px rgba(15,118,110,0.12)",
+    display: "flex", alignItems: "center", justifyContent: "center",
+  },
+  irrStripLabel: {
+    margin: 0, fontSize: 9, fontWeight: 700,
+    color: "#0F766E", letterSpacing: "0.1em", textTransform: "uppercase",
+  },
+  irrStripFarm: {
+    margin: 0, fontSize: 13, fontWeight: 800, color: "#0F172A", marginTop: 1,
+  },
+  irrDivider: {
+    width: 1, height: 32, background: "rgba(15,118,110,0.15)", flexShrink: 0,
+  },
+  irrBigNum: {
+    margin: 0, fontSize: 22, fontWeight: 900, letterSpacing: "-1px", lineHeight: 1,
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+  },
+  irrMetaLabel: {
+    margin: "3px 0 0", fontSize: 10, fontWeight: 500,
+    color: "rgba(0,0,0,0.4)", letterSpacing: "0.02em",
+  },
+  irrTrack: {
+    position: "relative", height: 7, borderRadius: 99,
+    background: "rgba(15,118,110,0.12)", overflow: "hidden",
+  },
+  irrFill: {
+    position: "absolute", left: 0, top: 0, bottom: 0, borderRadius: 99,
+  },
+  irrTrackShimmer: {
+    position: "absolute", top: 0, bottom: 0, width: "25%",
+    background: "linear-gradient(90deg, transparent, rgba(255,255,255,0.6), transparent)",
+    animation: "irr-shine 2.5s linear infinite",
+    pointerEvents: "none",
+  },
+
+  // Manual Valve Control card
+  valveCard: {
+    background: "white",
+    border: "1px solid rgba(0,0,0,0.08)",
+    borderRadius: 12,
+    padding: "14px 16px",
+    display: "flex",
+    flexDirection: "column",
+    gap: 12,
+  },
+  valveBtnRow: {
+    display: "flex",
+    gap: 8,
+  },
+  valveBtnBase: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    padding: "11px 10px",
+    borderRadius: 10,
+    fontSize: 13,
+    fontWeight: 700,
+    letterSpacing: "0.01em",
+    transition: "all 0.2s ease",
+    position: "relative",
+    overflow: "hidden",
+  },
+  valveBtnIcon: {
+    display: "flex",
+    alignItems: "center",
+    flexShrink: 0,
+  },
+  valveBtnLabel: {
+    whiteSpace: "nowrap",
+  },
+  valveActivePip: {
+    position: "absolute",
+    top: 6,
+    right: 7,
+    width: 6,
+    height: 6,
+    borderRadius: "50%",
+    background: "#86EFAC",
+    boxShadow: "0 0 5px rgba(134,239,172,0.8)",
+  },
+  valveFootNote: {
+    margin: 0,
+    fontSize: 11,
+    color: "#94A3B8",
+    fontWeight: 500,
+  },
+  valveErrNote: {
+    margin: 0,
+    fontSize: 11,
+    fontWeight: 600,
+    color: "#B91C1C",
+    background: "#FEF2F2",
+    border: "1px solid #FECACA",
+    borderRadius: 6,
+    padding: "5px 10px",
+  },
+
+  // Idle irrigation strip
+  irrIdleStrip: {
+    display: "flex", alignItems: "center", gap: 16, flexShrink: 0,
+    background: "#F8FAFC",
+    border: "1.5px solid #E2E8F0",
+    borderRadius: 12, padding: "10px 16px",
+  },
+  irrIdleCircle: {
+    width: 34, height: 34, borderRadius: "50%",
+    background: "white", border: "1.5px solid #E2E8F0",
+    display: "flex", alignItems: "center", justifyContent: "center",
+    flexShrink: 0,
+  },
+  irrIdleTopLabel: {
+    margin: 0, fontSize: 9, fontWeight: 700,
+    color: "#94A3B8", letterSpacing: "0.1em", textTransform: "uppercase",
+  },
+  irrIdleFarm: {
+    margin: 0, fontSize: 13, fontWeight: 800, color: "#0F172A", marginTop: 1,
+  },
+  irrIdleDivider: {
+    width: 1, height: 28, background: "#E2E8F0", flexShrink: 0,
+  },
+  irrIdleDot: {
+    display: "inline-block", width: 8, height: 8, borderRadius: "50%",
+    background: "#CBD5E1", flexShrink: 0,
+  },
+  irrIdleBadge: {
+    fontSize: 13, fontWeight: 700, color: "#64748B",
+  },
+  irrIdleValue: {
+    margin: 0, fontSize: 13, fontWeight: 700, color: "#0F172A",
+  },
 
   // Crop strip
   cropStrip:      { display: "flex", alignItems: "center", gap: 12, flexShrink: 0, background: "white", border: "1px solid rgba(0,0,0,0.07)", borderRadius: 10, padding: "7px 16px" },

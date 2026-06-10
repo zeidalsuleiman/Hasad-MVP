@@ -7,7 +7,7 @@ before composing its final answer.
 """
 
 import logging
-from typing import List
+from typing import Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import UUID4, BaseModel, Field
@@ -33,6 +33,14 @@ class AgentChatRequest(BaseModel):
         max_length=2000,
         description="Natural-language question or instruction for the agent",
         examples=["Is my farm at risk of disease today?"],
+    )
+    conversation_history: List[Dict[str, str]] = Field(
+        default=[],
+        description=(
+            "Recent conversation turns in {role, content} format. "
+            "Pass the last 4-6 messages so the agent can resolve 'yes/no' "
+            "replies back to the action it proposed in a prior turn."
+        ),
     )
 
 
@@ -94,7 +102,10 @@ def agent_chat(
 
     # ── Execute ───────────────────────────────────────────────────────────────
     try:
-        result = agent_executor.invoke({"input": full_input})
+        result = agent_executor.invoke({
+            "input": full_input,
+            "history": request.conversation_history,
+        })
     except Exception as exc:
         logger.error(
             "Agent execution failed for farm %s (user %s): %s",
