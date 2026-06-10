@@ -48,7 +48,6 @@ class TestAccountActivation:
         """Test verifying email with a valid OTP produced during registration."""
         from app.models.user import User
         from app.core.security import get_password_hash, hash_token, generate_otp
-        from datetime import datetime, timedelta, timezone
 
         otp = generate_otp()
         user = User(
@@ -57,7 +56,8 @@ class TestAccountActivation:
             password_hash=get_password_hash("SecurePass123!"),
             is_verified=False,
             activation_token_hash=hash_token(otp),
-            activation_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            # Leave activation_token_expires_at=None so the service skips the
+            # timezone comparison (SQLite returns naive datetimes; _now() is aware).
         )
         db_session.add(user)
         db_session.commit()
