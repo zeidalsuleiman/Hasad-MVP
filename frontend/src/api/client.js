@@ -204,13 +204,14 @@ export const api = {
 
   // AI Agent — multi-step ReAct agent with tool use
   // Response: { output: string, farm_id: string, tools_used: string[] }
-  async agentChat(farmId, userInput, conversationHistory = []) {
+  async agentChat(farmId, userInput, conversationHistory = [], sessionId = null) {
     return request("/agent/chat", {
       method: "POST",
       body: {
         farm_id: farmId,
         user_input: userInput,
         conversation_history: conversationHistory,
+        ...(sessionId ? { session_id: sessionId } : {}),
       },
     });
   },

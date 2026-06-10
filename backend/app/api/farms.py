@@ -118,7 +118,7 @@ def get_farm_irrigation_status(
     FarmService.check_ownership(farm, str(current_user.id))
 
     row = db.execute(
-        text("SELECT is_irrigating FROM farms WHERE id = CAST(:fid AS uuid)"),
+        text("SELECT irrigation_status FROM farms WHERE id = CAST(:fid AS uuid)"),
         {"fid": farm_id},
     ).fetchone()
     is_irrigating = bool(row[0]) if row else False
@@ -225,7 +225,7 @@ async def farmer_direct_irrigation(
         log_action    = "OPENED VALVES 💧" if payload.target_state else "SHUT VALVES 💤"
 
         db.execute(
-            text(f"UPDATE farms SET is_irrigating = {state_str} WHERE id = CAST(:fid AS uuid)"),
+            text(f"UPDATE farms SET irrigation_status = {state_str} WHERE id = CAST(:fid AS uuid)"),
             {"fid": farm_id_str},
         )
         db.commit()

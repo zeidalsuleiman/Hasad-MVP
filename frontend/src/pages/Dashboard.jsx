@@ -10,6 +10,10 @@ const _DASH_KEYFRAMES = `
 @keyframes irr-drip  { 0%,100% { transform:translateY(0); } 50% { transform:translateY(2px) scale(.97); } }
 @keyframes valve-on-pulse  { 0%,100% { box-shadow: 0 0 0 0 rgba(15,118,110,0.45); } 60% { box-shadow: 0 0 0 9px rgba(15,118,110,0); } }
 @keyframes valve-dot-blink { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+@keyframes chat-dot-wave { 0%,60%,100% { transform:translateY(0); opacity:.4; } 30% { transform:translateY(-6px); opacity:1; } }
+@keyframes chat-bubble-in { 0% { opacity:0; transform:translateY(8px) scale(.97); } 100% { opacity:1; transform:translateY(0) scale(1); } }
+@keyframes avatar-glow { 0%,100% { box-shadow:0 0 0 0 rgba(15,118,110,0.35); } 50% { box-shadow:0 0 0 6px rgba(15,118,110,0); } }
+@keyframes badge-pop { 0% { opacity:0; transform:scale(.7); } 100% { opacity:1; transform:scale(1); } }
 `;
 let _irrKfInjected = false;
 function injectIrrKeyframes() {
@@ -72,6 +76,62 @@ const TOOL_BADGE_ICONS = {
   "Ran ML Model":        "🧠",
 };
 
+// ─── Tool badge colour map ────────────────────────────────────────────────────
+const TOOL_BADGE_COLORS = {
+  "Checked Sensor Data": { bg: "#EFF6FF", border: "#BFDBFE", color: "#1D4ED8" },
+  "Ran ML Model":        { bg: "#F5F3FF", border: "#DDD6FE", color: "#6D28D9" },
+  "Listed Farms":        { bg: "#FFF7ED", border: "#FED7AA", color: "#C2410C" },
+};
+
+// ─── Simple markdown renderer ────────────────────────────────────────────────
+function renderBold(text) {
+  const parts = text.split(/\*\*(.+?)\*\*/g);
+  return parts.map((p, i) =>
+    i % 2 === 1
+      ? <strong key={i} style={{ fontWeight: 700, color: "inherit" }}>{p}</strong>
+      : p
+  );
+}
+
+function renderMarkdown(text) {
+  if (!text) return null;
+  const lines = text.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    // Blank line → small spacer
+    if (!trimmed) { out.push(<div key={i} style={{ height: 6 }} />); i++; continue; }
+    // Bullet point
+    if (trimmed.startsWith("- ") || trimmed.startsWith("• ")) {
+      const content = trimmed.replace(/^[-•]\s+/, "");
+      out.push(
+        <div key={i} style={{ display: "flex", gap: 8, marginLeft: 2, marginTop: 3 }}>
+          <span style={{ color: "#0F766E", fontWeight: 900, fontSize: 15, flexShrink: 0, lineHeight: 1.5 }}>›</span>
+          <span style={{ lineHeight: 1.65 }}>{renderBold(content)}</span>
+        </div>
+      );
+      i++; continue;
+    }
+    // Numbered list
+    const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (numMatch) {
+      out.push(
+        <div key={i} style={{ display: "flex", gap: 8, marginLeft: 2, marginTop: 3 }}>
+          <span style={{ color: "#0F766E", fontWeight: 800, fontSize: 12, flexShrink: 0, lineHeight: 1.65, minWidth: 16 }}>{numMatch[1]}.</span>
+          <span style={{ lineHeight: 1.65 }}>{renderBold(numMatch[2])}</span>
+        </div>
+      );
+      i++; continue;
+    }
+    // Regular text
+    out.push(<div key={i} style={{ lineHeight: 1.7 }}>{renderBold(line)}</div>);
+    i++;
+  }
+  return out;
+}
+
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 export default function Dashboard() {
   const { user, logout } = useAuth();
@@ -121,8 +181,8 @@ export default function Dashboard() {
     if (!selectedFarm) return;
     loadWeather(selectedFarm.id);
     loadCropConfig(selectedFarm.id);
-    loadIrrigationHistory(selectedFarm.id);
-    loadDiseaseHistory(selectedFarm.id);
+    runIrrigationForFarm(selectedFarm.id);
+    runDiseaseForFarm(selectedFarm.id);
     setChatErr("");
     setValveErr("");
     setActiveSession(null);
@@ -130,7 +190,7 @@ export default function Dashboard() {
     setSessions([]);
     setMenuOpenId(null);
     setRenamingId(null);
-    loadSessionsForFarm(selectedFarm.id);
+    loadSessionsForFarm(selectedFarm.id, selectedFarm.name);
   }, [selectedFarm?.id]);
 
   useEffect(() => {
@@ -214,24 +274,37 @@ export default function Dashboard() {
     try {
       const data = await api.getIrrigationHistory(farmId, 1);
       setIrrigation(data && data.length > 0 ? data[0] : null);
-    } catch (e) { setIrrigation(null); }
+    } catch { setIrrigation(null); }
   }
 
   async function loadDiseaseHistory(farmId) {
     try {
       const data = await api.getDiseaseRiskHistory(farmId, 1);
       setDisease(data && data.length > 0 ? data[0] : null);
-    } catch (e) { setDisease(null); }
+    } catch { setDisease(null); }
+  }
+
+  async function runIrrigationForFarm(farmId) {
+    setRunningIrr(true);
+    try {
+      const result = await api.calculateIrrigation(farmId);
+      setIrrigation(result);
+    } catch (e) { console.error(e); }
+    finally { setRunningIrr(false); }
+  }
+
+  async function runDiseaseForFarm(farmId) {
+    setRunningDis(true);
+    try {
+      const result = await api.calculateDiseaseRisk(farmId);
+      setDisease(result);
+    } catch (e) { console.error(e); }
+    finally { setRunningDis(false); }
   }
 
   async function runIrrigation() {
     if (!selectedFarm) return;
-    setRunningIrr(true);
-    try {
-      const result = await api.calculateIrrigation(selectedFarm.id);
-      setIrrigation(result);
-    } catch (e) { console.error(e); }
-    finally { setRunningIrr(false); }
+    await runIrrigationForFarm(selectedFarm.id);
   }
 
   async function handleToggleIrrigation(targetState) {
@@ -254,16 +327,49 @@ export default function Dashboard() {
 
   async function runDisease() {
     if (!selectedFarm) return;
-    setRunningDis(true);
+    await runDiseaseForFarm(selectedFarm.id);
+  }
+
+  // ── Auto-greet: triggered for farms with no chat history ─────────────────
+  async function autoGreetFarm(farmId, farmName) {
     try {
-      const result = await api.calculateDiseaseRisk(selectedFarm.id);
-      setDisease(result);
-    } catch (e) { console.error(e); }
-    finally { setRunningDis(false); }
+      const s = await api.createChatSession(farmId);
+      setSessions([s]);
+      setActiveSession(s);
+      setMessages([{ id: "__thinking__", role: "thinking" }]);
+
+      const briefingInput = [
+        `I just opened ${farmName}. Please fetch my farm's current sensor data,`,
+        "analyze the weather conditions, determine if irrigation is needed today,",
+        "assess the disease risk, and give me a warm welcome with your full situation",
+        "report and recommendations.",
+        `\n\n[Active Farm ID: ${farmId}][Active Farm Name: ${farmName}][Current Irrigation Status: IDLE (not irrigating)]`,
+      ].join(" ");
+
+      const res = await api.agentChat(farmId, briefingInput, [], s.id);
+
+      setMessages([{
+        id: "agent_" + Date.now(),
+        role: "assistant",
+        content: res.output,
+        tools_used: res.tools_used || [],
+        created_at: new Date().toISOString(),
+      }]);
+
+      setSessions(prev => prev.map(sess =>
+        sess.id === s.id
+          ? { ...sess, title: "Farm Briefing", updated_at: new Date().toISOString() }
+          : sess
+      ));
+    } catch (e) {
+      console.error("Auto-greet failed:", e);
+      setMessages([]);
+      setActiveSession(null);
+    }
   }
 
   // ── Chat sessions ────────────────────────────────────────────────────────
-  async function loadSessionsForFarm(farmId) {
+  async function loadSessionsForFarm(farmId, farmName) {
     setLoadingSessions(true);
     try {
       const data = await api.listChatSessions(farmId);
@@ -273,8 +379,8 @@ export default function Dashboard() {
         setActiveSession(s);
         setMessages(s.messages || []);
       } else {
-        setActiveSession(null);
-        setMessages([]);
+        // No chat history — agent proactively greets and briefs the farmer
+        await autoGreetFarm(farmId, farmName || "your farm");
       }
     } catch (e) { console.error(e); }
     finally { setLoadingSessions(false); }
@@ -366,7 +472,7 @@ export default function Dashboard() {
     const agentInput = `${text}\n\n[Active Farm ID: ${selectedFarm.id}][Active Farm Name: ${selectedFarm.name}][Current Irrigation Status: ${irrStatusLabel}]`;
 
     try {
-      const res = await api.agentChat(selectedFarm.id, agentInput, history);
+      const res = await api.agentChat(selectedFarm.id, agentInput, history, activeSession?.id);
 
       const agentBubble = {
         id: "agent_" + Date.now(),
@@ -719,20 +825,31 @@ export default function Dashboard() {
               {/* Main chat */}
               <div style={S.chatMain}>
                 <div style={S.chatCardHead}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <IconBot size={14} />
-                    <span>AI Agent — <strong>{selectedFarm?.name}</strong></span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <div style={S.headerAvatar}>
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 8V4H8"/><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M6 13h.01"/><path d="M10 13h.01"/></svg>
+                    </div>
+                    <div>
+                      <div style={{ fontWeight: 800, fontSize: 13, color: "#0F172A", letterSpacing: "-0.2px" }}>HASAD Agent</div>
+                      <div style={{ fontSize: 11, color: "#0F766E", fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
+                        <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#10B981", display: "inline-block" }} />
+                        {selectedFarm?.name}
+                      </div>
+                    </div>
                   </div>
                 </div>
 
                 <div style={S.messages} className="chat-messages-scroll">
                   {!activeSession ? (
                     <div style={S.chatEmpty}>
-                      <div style={{ opacity: 0.2, marginBottom: 16 }}><IconBot size={48} /></div>
-                      <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 8, color: "#0F172A" }}>
+                      <div style={S.emptyAvatarRing}><IconBot size={28} /></div>
+                      <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 6, color: "#0F172A" }}>
                         {sessions.length === 0
                           ? `No chats for ${selectedFarm?.name || "this farm"} yet`
                           : "Select a chat from the sidebar"}
+                      </div>
+                      <div style={{ fontSize: 13, color: "rgba(0,0,0,0.4)", marginBottom: 20 }}>
+                        Your AI farming assistant is ready.
                       </div>
                       {sessions.length === 0 && (
                         <button style={S.startChatBtn} onClick={startNewChat}>
@@ -742,12 +859,12 @@ export default function Dashboard() {
                     </div>
                   ) : messages.length === 0 ? (
                     <div style={S.chatEmpty}>
-                      <div style={{ opacity: 0.25, marginBottom: 12 }}><IconBot size={48} /></div>
+                      <div style={S.emptyAvatarRing}><IconBot size={28} /></div>
                       <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
                         Ask me about {selectedFarm?.name}
                       </div>
-                      <div style={{ fontSize: 13, color: "rgba(0,0,0,0.45)", marginBottom: 20 }}>
-                        Irrigation, disease risk, weather, or any farming question.
+                      <div style={{ fontSize: 13, color: "rgba(0,0,0,0.4)", marginBottom: 20 }}>
+                        Irrigation needs, disease risk, weather conditions, and more.
                       </div>
                       <div style={S.chips}>
                         {["How should I irrigate today?", "What's the disease risk?", "Explain current weather"].map(q => (
@@ -757,52 +874,80 @@ export default function Dashboard() {
                     </div>
                   ) : (
                     messages.map((msg, i) => {
-                      // ── Thinking bubble ───────────────────────────────────
-                      if (msg.role === "thinking") {
-                        return (
-                          <div key="__thinking__" style={S.botMsg}>
-                            <div style={S.msgRole}>HASAD Agent</div>
+
+                      // ── Thinking bubble ─────────────────────────────────────
+                      if (msg.role === "thinking") return (
+                        <div key="__thinking__" style={S.agentRow}>
+                          <div style={S.agentAvatar}>
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 8V4H8"/><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M6 13h.01"/><path d="M10 13h.01"/></svg>
+                          </div>
+                          <div style={S.agentBubble}>
+                            <div style={S.agentLabel}>HASAD Agent</div>
                             <div style={S.thinkingRow}>
-                              <span style={{ ...S.thinkingDot, animationDelay: "0ms" }} />
-                              <span style={{ ...S.thinkingDot, animationDelay: "180ms" }} />
-                              <span style={{ ...S.thinkingDot, animationDelay: "360ms" }} />
-                              <span style={S.thinkingLabel}>Thinking…</span>
+                              {[0, 160, 320].map(d => (
+                                <span key={d} style={{ ...S.thinkingDot, animationDelay: `${d}ms` }} />
+                              ))}
+                              <span style={S.thinkingLabel}>Analyzing your farm…</span>
                             </div>
                           </div>
-                        );
-                      }
+                        </div>
+                      );
 
-                      // ── Normal message ────────────────────────────────────
+                      // ── Agent bubble ────────────────────────────────────────
+                      if (msg.role === "assistant") return (
+                        <div key={msg.id || i} style={S.agentRow}>
+                          <div style={S.agentAvatar}>
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 8V4H8"/><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M6 13h.01"/><path d="M10 13h.01"/></svg>
+                          </div>
+                          <div style={S.agentBubble}>
+                            <div style={S.agentLabel}>
+                              HASAD Agent
+                              {msg.created_at && (
+                                <span style={S.bubbleTime}>{fmtTime(new Date(msg.created_at).getTime())}</span>
+                              )}
+                            </div>
+                            <div style={S.msgText}>{renderMarkdown(msg.content)}</div>
+
+                            {msg.tools_used?.length > 0 && (
+                              <div style={S.toolBadges}>
+                                {msg.tools_used.map(label => {
+                                  const c = TOOL_BADGE_COLORS[label] || { bg: "#F0FDF4", border: "rgba(15,118,110,0.25)", color: "#065F46" };
+                                  return (
+                                    <span key={label} style={{ ...S.toolBadge, background: c.bg, borderColor: c.border, color: c.color }}>
+                                      <span style={{ fontSize: 13 }}>{TOOL_BADGE_ICONS[label] || "🔧"}</span>
+                                      {label}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {msg.citations_json?.sources?.length > 0 && (
+                              <div style={S.sources}>
+                                {msg.citations_json.sources.map(src => (
+                                  <span key={src} style={S.sourceTag}>{src}</span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+
+                      // ── User bubble ─────────────────────────────────────────
                       return (
-                        <div key={msg.id || i} style={msg.role === "user" ? S.userMsg : S.botMsg}>
-                          <div style={S.msgRole}>{msg.role === "user" ? "You" : "HASAD Agent"}</div>
-                          <div style={S.msgText}>{msg.content}</div>
-
-                          {/* Tool-use badges */}
-                          {msg.role === "assistant" && msg.tools_used?.length > 0 && (
-                            <div style={S.toolBadges}>
-                              {msg.tools_used.map(label => (
-                                <span key={label} style={S.toolBadge}>
-                                  {TOOL_BADGE_ICONS[label] || "🔧"} {label}
-                                </span>
-                              ))}
+                        <div key={msg.id || i} style={S.userRow}>
+                          <div style={S.userBubble}>
+                            <div style={S.userLabel}>
+                              You
+                              {msg.created_at && (
+                                <span style={S.bubbleTimeUser}>{fmtTime(new Date(msg.created_at).getTime())}</span>
+                              )}
                             </div>
-                          )}
-
-                          {/* Legacy source tags (kept for backwards compat) */}
-                          {msg.role === "assistant" && msg.citations_json?.sources?.length > 0 && (
-                            <div style={S.sources}>
-                              {msg.citations_json.sources.map(src => (
-                                <span key={src} style={S.sourceTag}>{src}</span>
-                              ))}
-                            </div>
-                          )}
-
-                          {msg.created_at && (
-                            <div style={msg.role === "user" ? S.msgTimeUser : S.msgTime}>
-                              {fmtTime(new Date(msg.created_at).getTime())}
-                            </div>
-                          )}
+                            <div style={S.userMsgText}>{msg.content}</div>
+                          </div>
+                          <div style={S.userAvatar}>
+                            {(user?.full_name?.[0] || "U").toUpperCase()}
+                          </div>
                         </div>
                       );
                     })
@@ -813,18 +958,24 @@ export default function Dashboard() {
                 {chatErr && <div style={S.chatErrBox}>{chatErr}</div>}
 
                 <form style={S.inputRow} onSubmit={handleSend}>
-                  <input
-                    style={S.chatInput}
-                    type="text"
-                    placeholder={activeSession ? "Ask about your farm…" : "Start a new chat first"}
-                    value={input}
-                    onChange={e => setInput(e.target.value)}
-                    disabled={sending || !activeSession || !selectedFarm}
-                    maxLength={2000}
-                  />
-                  <button style={S.sendBtn} type="submit" disabled={sending || !input.trim() || !activeSession || !selectedFarm}>
-                    {sending ? <div style={S.spinner} /> : <IconSend />}
-                  </button>
+                  <div style={S.inputWrap}>
+                    <svg style={{ flexShrink: 0, opacity: 0.4 }} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F766E" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                    <input
+                      style={S.chatInput}
+                      type="text"
+                      placeholder={activeSession ? "Ask about irrigation, disease risk, weather…" : "Start a new chat first"}
+                      value={input}
+                      onChange={e => setInput(e.target.value)}
+                      disabled={sending || !activeSession || !selectedFarm}
+                      maxLength={2000}
+                    />
+                    <button style={{
+                      ...S.sendBtn,
+                      ...((!input.trim() || !activeSession || !selectedFarm) ? { opacity: 0.5 } : {})
+                    }} type="submit" disabled={sending || !input.trim() || !activeSession || !selectedFarm}>
+                      {sending ? <div style={S.spinner} /> : <IconSend />}
+                    </button>
+                  </div>
                 </form>
               </div>
             </div>
@@ -1097,7 +1248,7 @@ const S = {
   weatherPillValue:  { fontSize: 13, fontWeight: 700, color: "#0F172A" },
 
   // AI Chat Card
-  chatCard:     { flex: 1, minHeight: 0, background: "white", border: "1px solid rgba(0,0,0,0.08)", borderRadius: 12, display: "flex", flexDirection: "row", overflow: "hidden" },
+  chatCard: { flex: 1, minHeight: 0, background: "white", border: "1px solid rgba(0,0,0,0.08)", borderRadius: 12, display: "flex", flexDirection: "row", overflow: "hidden" },
 
   // Sidebar
   chatSidebar:       { width: 200, borderRight: "1px solid rgba(0,0,0,0.06)", display: "flex", flexDirection: "column", flexShrink: 0, background: "#FAFAFA" },
@@ -1113,41 +1264,58 @@ const S = {
   contextMenu:       { position: "absolute", right: 6, top: "100%", background: "white", border: "1px solid rgba(0,0,0,0.1)", borderRadius: 8, boxShadow: "0 4px 16px rgba(0,0,0,0.12)", zIndex: 200, minWidth: 110, padding: "4px 0", overflow: "hidden" },
   contextMenuItem:   { display: "block", width: "100%", textAlign: "left", background: "none", border: "none", padding: "8px 14px", fontSize: 12, fontWeight: 600, cursor: "pointer", color: "#0F172A" },
   renameInput:       { width: "100%", fontSize: 12, fontWeight: 600, border: "1px solid rgba(15,118,110,0.4)", borderRadius: 6, padding: "4px 8px", outline: "none", background: "white", boxSizing: "border-box" },
-  startChatBtn:      { padding: "10px 24px", borderRadius: 10, border: 0, background: "#0F766E", color: "white", fontWeight: 700, fontSize: 14, cursor: "pointer" },
+  startChatBtn:      { padding: "10px 28px", borderRadius: 24, border: 0, background: "linear-gradient(135deg,#0F766E,#14B8A6)", color: "white", fontWeight: 700, fontSize: 14, cursor: "pointer", boxShadow: "0 4px 14px rgba(15,118,110,0.35)" },
 
   // Chat main
-  chatMain:     { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" },
-  chatCardHead: { padding: "10px 16px", borderBottom: "1px solid rgba(0,0,0,0.06)", background: "#F0FDF4", fontSize: 12, fontWeight: 600, color: "#0F766E", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 },
+  chatMain:    { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" },
+  chatCardHead: { padding: "11px 16px", borderBottom: "1px solid rgba(0,0,0,0.06)", background: "white", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 },
+  headerAvatar: { width: 32, height: 32, borderRadius: "50%", background: "linear-gradient(135deg,#0F766E,#14B8A6)", display: "grid", placeItems: "center", color: "white", flexShrink: 0 },
 
-  messages:      { flex: 1, minHeight: 0, maxHeight: "60vh", overflowY: "auto", padding: "16px 20px", display: "flex", flexDirection: "column", gap: 16 },
-  chatEmpty: { margin: "auto", textAlign: "center", maxWidth: 420, padding: "32px 0" },
-  chips:     { display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" },
-  chip:      { padding: "7px 14px", borderRadius: 20, border: "1px solid rgba(0,0,0,0.1)", background: "white", cursor: "pointer", fontSize: 12, fontWeight: 600, color: "#0F172A" },
+  messages:  { flex: 1, minHeight: 0, maxHeight: "60vh", overflowY: "auto", padding: "20px 20px 12px", display: "flex", flexDirection: "column", gap: 18, background: "#F8FAFC" },
 
-  userMsg:   { alignSelf: "flex-end", maxWidth: "72%", background: "#0F766E", color: "white", borderRadius: "16px 16px 4px 16px", padding: "12px 16px" },
-  botMsg:    { alignSelf: "flex-start", maxWidth: "80%", background: "white", border: "1px solid rgba(0,0,0,0.08)", borderRadius: "16px 16px 16px 4px", padding: "12px 16px" },
-  msgRole:   { fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.5, opacity: 0.6, marginBottom: 5 },
-  msgText:     { fontSize: 14, lineHeight: 1.6, whiteSpace: "pre-wrap" },
-  msgTime:     { fontSize: 10, color: "rgba(0,0,0,0.3)", marginTop: 5 },
-  msgTimeUser: { fontSize: 10, color: "rgba(255,255,255,0.45)", marginTop: 5, textAlign: "right" },
+  // Empty state
+  chatEmpty:      { margin: "auto", textAlign: "center", maxWidth: 380, padding: "28px 0" },
+  emptyAvatarRing:{ width: 60, height: 60, borderRadius: "50%", background: "linear-gradient(135deg,#0F766E,#14B8A6)", display: "grid", placeItems: "center", margin: "0 auto 16px", color: "white", boxShadow: "0 4px 16px rgba(15,118,110,0.25)", animation: "avatar-glow 3s ease-in-out infinite" },
+  chips:          { display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" },
+  chip:           { padding: "8px 16px", borderRadius: 20, border: "1px solid rgba(15,118,110,0.2)", background: "white", cursor: "pointer", fontSize: 12, fontWeight: 600, color: "#0F766E", boxShadow: "0 1px 4px rgba(0,0,0,0.06)" },
+
+  // Agent message row
+  agentRow:    { display: "flex", gap: 10, alignItems: "flex-start", animation: "chat-bubble-in 0.25s ease-out" },
+  agentAvatar: { width: 32, height: 32, borderRadius: "50%", background: "linear-gradient(135deg,#0F766E,#14B8A6)", display: "grid", placeItems: "center", color: "white", flexShrink: 0, boxShadow: "0 2px 8px rgba(15,118,110,0.3)" },
+  agentBubble: { maxWidth: "80%", background: "white", borderRadius: "4px 18px 18px 18px", padding: "13px 17px 11px", border: "1px solid rgba(15,118,110,0.1)", boxShadow: "0 2px 12px rgba(0,0,0,0.07)" },
+  agentLabel:  { fontSize: 11, fontWeight: 800, color: "#0F766E", letterSpacing: "0.3px", marginBottom: 7, display: "flex", alignItems: "center", gap: 8 },
+
+  // User message row
+  userRow:    { display: "flex", gap: 10, alignItems: "flex-start", flexDirection: "row-reverse", animation: "chat-bubble-in 0.2s ease-out" },
+  userAvatar: { width: 32, height: 32, borderRadius: "50%", background: "#0F172A", display: "grid", placeItems: "center", color: "white", flexShrink: 0, fontSize: 13, fontWeight: 800 },
+  userBubble: { maxWidth: "72%", background: "linear-gradient(135deg,#0F766E,#0D9488)", borderRadius: "18px 4px 18px 18px", padding: "13px 17px 11px", boxShadow: "0 4px 14px rgba(15,118,110,0.25)" },
+  userLabel:  { fontSize: 11, fontWeight: 800, color: "rgba(255,255,255,0.75)", letterSpacing: "0.3px", marginBottom: 6, display: "flex", alignItems: "center", gap: 8 },
+  userMsgText:{ fontSize: 14, lineHeight: 1.65, color: "white", fontWeight: 500 },
+
+  msgText:      { fontSize: 14, lineHeight: 1.65, color: "#1E293B", fontWeight: 400 },
+  bubbleTime:   { fontSize: 10, color: "rgba(0,0,0,0.3)", fontWeight: 500, marginLeft: "auto" },
+  bubbleTimeUser:{ fontSize: 10, color: "rgba(255,255,255,0.5)", fontWeight: 500, marginLeft: "auto" },
+
   sources:   { display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" },
   sourceTag: { padding: "3px 9px", borderRadius: 10, background: "#F1F5F9", border: "1px solid rgba(0,0,0,0.07)", fontSize: 11, fontWeight: 700, color: "#334155" },
 
-  // Thinking bubble
-  thinkingRow:   { display: "flex", alignItems: "center", gap: 6, padding: "6px 0" },
-  thinkingDot:   { display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: "#0F766E", animation: "thinking-bounce 1.4s ease-in-out infinite" },
-  thinkingLabel: { fontSize: 12, color: "rgba(0,0,0,0.4)", fontWeight: 600, marginLeft: 4 },
+  // Thinking animation
+  thinkingRow:   { display: "flex", alignItems: "center", gap: 5, padding: "4px 0" },
+  thinkingDot:   { display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: "linear-gradient(135deg,#0F766E,#14B8A6)", animation: "chat-dot-wave 1.3s ease-in-out infinite" },
+  thinkingLabel: { fontSize: 12, color: "#64748B", fontWeight: 600, marginLeft: 6, fontStyle: "italic" },
 
-  // Tool-use badges shown below agent replies
-  toolBadges: { display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" },
-  toolBadge:  { display: "inline-flex", alignItems: "center", gap: 4, padding: "3px 10px", borderRadius: 20, background: "#F0FDF4", border: "1px solid rgba(15,118,110,0.25)", fontSize: 11, fontWeight: 700, color: "#065F46" },
+  // Tool badges
+  toolBadges: { display: "flex", gap: 5, marginTop: 11, flexWrap: "wrap" },
+  toolBadge:  { display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 11px", borderRadius: 20, border: "1px solid", fontSize: 11, fontWeight: 700, animation: "badge-pop 0.2s ease-out" },
 
   chatErrBox: { margin: "0 16px 8px", padding: "10px 14px", background: "#FEF2F2", color: "#B91C1C", borderRadius: 8, fontSize: 13, fontWeight: 600, flexShrink: 0 },
 
-  inputRow:  { padding: "12px 16px", borderTop: "1px solid rgba(0,0,0,0.06)", background: "white", display: "flex", gap: 10, flexShrink: 0 },
-  chatInput: { flex: 1, padding: "10px 16px", borderRadius: 20, border: "1px solid rgba(0,0,0,0.1)", outline: "none", background: "#F8FAFC", fontSize: 14, fontWeight: 500 },
-  sendBtn:   { padding: "10px 14px", borderRadius: 20, border: 0, background: "#0F766E", color: "white", cursor: "pointer", display: "grid", placeItems: "center", minWidth: 44 },
-  spinner:   { width: 16, height: 16, border: "2px solid rgba(255,255,255,0.3)", borderTop: "2px solid white", borderRadius: "50%", animation: "spin 0.8s linear infinite" },
+  // Input
+  inputRow:  { padding: "10px 14px", borderTop: "1px solid rgba(0,0,0,0.06)", background: "white", flexShrink: 0 },
+  inputWrap: { display: "flex", alignItems: "center", gap: 10, background: "#F1F5F9", borderRadius: 28, padding: "6px 6px 6px 14px", border: "1px solid rgba(0,0,0,0.08)", transition: "border-color 0.15s" },
+  chatInput: { flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 14, fontWeight: 500, color: "#0F172A" },
+  sendBtn:   { padding: "9px 13px", borderRadius: 22, border: 0, background: "linear-gradient(135deg,#0F766E,#14B8A6)", color: "white", cursor: "pointer", display: "grid", placeItems: "center", minWidth: 40, boxShadow: "0 2px 8px rgba(15,118,110,0.3)", flexShrink: 0 },
+  spinner:   { width: 15, height: 15, border: "2px solid rgba(255,255,255,0.3)", borderTop: "2px solid white", borderRadius: "50%", animation: "spin 0.8s linear infinite" },
 
   // Two data cards (bottom row)
   dataRow: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, flexShrink: 0 },

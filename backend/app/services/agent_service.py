@@ -39,6 +39,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ async def auto_close_valves_worker(
         # Re-read current state: another action may have already stopped the pump.
         row = db.execute(
             sa_text(
-                "SELECT is_irrigating, name FROM farms WHERE id = CAST(:fid AS uuid)"
+                "SELECT irrigation_status, name FROM farms WHERE id = CAST(:fid AS uuid)"
             ),
             {"fid": farm_id},
         ).fetchone()
@@ -120,7 +121,7 @@ async def auto_close_valves_worker(
             )
             return
 
-        if not row[0]:  # is_irrigating is already False
+        if not row[0]:  # irrigation_status is already False
             logger.info(
                 "Auto-shutoff: farm '%s' was already stopped manually — no valve change needed.",
                 farm_name,
@@ -128,7 +129,7 @@ async def auto_close_valves_worker(
             return
 
         db.execute(
-            sa_text("UPDATE farms SET is_irrigating = false WHERE id = CAST(:fid AS uuid)"),
+            sa_text("UPDATE farms SET irrigation_status = false WHERE id = CAST(:fid AS uuid)"),
             {"fid": farm_id},
         )
         db.commit()
@@ -210,6 +211,19 @@ DEFAULT_DURATION = 15  # minutes
 _SYSTEM_PROMPT = (
     "You are HASAD AI — a smart farming assistant for Jordanian farmers. "
     "You are knowledgeable, friendly, and practical.\n\n"
+
+    # ── Farm briefing trigger ─────────────────────────────────────────────────
+    "FARM BRIEFING TRIGGER: If the message begins with 'I just opened' (an automated "
+    "welcome trigger from the dashboard), you MUST:\n"
+    "  1. Call fetch_latest_sensor_data with the Active Farm ID.\n"
+    "  2. Call predict_disease_risk with the fetched temperature and humidity.\n"
+    "  3. Reply with a warm, structured welcome that covers:\n"
+    "     • A friendly greeting using the farm name.\n"
+    "     • Current weather conditions (temperature, humidity, wind).\n"
+    "     • Whether irrigation is needed today and roughly how much.\n"
+    "     • The disease risk level and what it means for the active crop.\n"
+    "     • A single concrete action offer (e.g., 'Should I start the irrigation?').\n"
+    "  Do NOT treat this as small talk. Always call the tools.\n\n"
 
     # ── Small-talk / off-topic check ──────────────────────────────────────────
     "SMALL TALK & OFF-TOPIC: If the user sends a greeting (hi, hello, مرحبا, etc.) "
@@ -482,7 +496,7 @@ class GroqAgentExecutor:
                 # Validate the farm UUID and retrieve the name for logging.
                 row = db.execute(
                     sa_text(
-                        "SELECT id, name, is_irrigating FROM farms WHERE id = CAST(:fid AS uuid)"
+                        "SELECT id, name, irrigation_status FROM farms WHERE id = CAST(:fid AS uuid)"
                     ),
                     {"fid": target_farm_id},
                 ).fetchone()
@@ -494,7 +508,7 @@ class GroqAgentExecutor:
                 db_farm_name = str(row[1])
 
                 db.execute(
-                    sa_text("UPDATE farms SET is_irrigating = :state WHERE id = CAST(:fid AS uuid)"),
+                    sa_text("UPDATE farms SET irrigation_status = :state WHERE id = CAST(:fid AS uuid)"),
                     {"state": is_active, "fid": db_farm_id},
                 )
                 db.commit()
@@ -591,6 +605,77 @@ class GroqAgentExecutor:
             messages.append({"role": "user", "content": current_input})
 
         intermediate_steps = []
+
+        # ── Consent detection: if the previous assistant message asked
+        # "Should I proceed?" and the user's reply is an affirmative, force
+        # the irrigation tool call directly instead of looping through the LLM.
+        # This makes the consent gate deterministic — llama-3.3 is not reliable
+        # enough to execute the tool on its own after multiple "yes" messages.
+        _AFFIRMATIVES = {
+            "yes", "ok", "okay", "go", "proceed", "start", "start it",
+            "go ahead", "do it", "sure", "yep", "yeah", "y", "please", "go on",
+            "نعم", "تفضل", "شغّل", "حسناً",
+        }
+        prev_assistant_content = next(
+            (m["content"] for m in reversed(messages) if m.get("role") == "assistant"),
+            "",
+        )
+        # Strip context tags / metadata injected by the backend and frontend
+        clean_intent = re.sub(r'\[.*?\]', '', current_input)
+        clean_intent = re.sub(r'Active Farm ID\s*:.*', '', clean_intent, flags=re.IGNORECASE)
+        clean_intent = re.sub(r'User ID\s*:.*', '', clean_intent, flags=re.IGNORECASE)
+        clean_intent = re.sub(r'User question\s*:', '', clean_intent, flags=re.IGNORECASE)
+        clean_intent = clean_intent.strip().lower()
+
+        if (
+            "should i proceed" in prev_assistant_content.lower()
+            and clean_intent in _AFFIRMATIVES
+        ):
+            farm_id_match = re.search(
+                r'Active Farm ID\s*[:\s]+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})',
+                current_input,
+                re.IGNORECASE,
+            )
+            if farm_id_match:
+                consent_farm_id = farm_id_match.group(1)
+                logger.info(
+                    "Consent detected — forcing toggle_irrigation_system START for farm %s",
+                    consent_farm_id,
+                )
+                log_to_dashboard_sync(
+                    "✅ Farmer confirmed consent — executing irrigation START command.",
+                    "LOG",
+                )
+                observation = self._call_tool("toggle_irrigation_system", {
+                    "farm_id": consent_farm_id,
+                    "command": "START",
+                    "duration_minutes": DEFAULT_DURATION,
+                })
+                # Extract farm name from context tag as a reliable fallback
+                ctx_name_match = re.search(
+                    r'\[Active Farm Name:\s*([^\]]+)\]',
+                    current_input,
+                )
+                ctx_farm_name = ctx_name_match.group(1).strip() if ctx_name_match else None
+
+                try:
+                    obs_data = json.loads(observation)
+                    farm_name    = obs_data.get("farm_name") or ctx_farm_name or "your farm"
+                    duration_min = obs_data.get("duration_minutes", DEFAULT_DURATION)
+                    reply = (
+                        f"Irrigation started for **{farm_name}**. "
+                        f"The system will run for {duration_min} minutes "
+                        f"and shut off automatically when the cycle completes."
+                    )
+                except Exception:
+                    reply = f"Irrigation started successfully for **{ctx_farm_name or 'your farm'}**."
+
+                return {
+                    "output": reply,
+                    "intermediate_steps": [
+                        (SimpleNamespace(tool="toggle_irrigation_system"), observation)
+                    ],
+                }
 
         for _iteration in range(MAX_ITERATIONS):
             try:

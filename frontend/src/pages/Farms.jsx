@@ -228,18 +228,7 @@ export default function Farms() {
         console.warn("Crop creation failed (non-fatal):", cropErr.message);
       }
 
-      if (isFirst) {
-        navigate("/dashboard");
-        return;
-      }
-      setCreateData({
-        name: "", latitude: "", longitude: "",
-        area_dunum: "", soil_type: "", irrigation_method: "", notes: "",
-        crop_type: "TOMATO", crop_stage: "INITIAL",
-        planting_date: "", root_depth_m: "", kc_value_override: "",
-      });
-      setShowCreateForm(false);
-      loadFarms();
+      navigate("/dashboard");
     } catch (err) {
       setCreateError(err.message);
     } finally {

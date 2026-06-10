@@ -7,7 +7,9 @@ before composing its final answer.
 """
 
 import logging
-from typing import Dict, List
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import UUID4, BaseModel, Field
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.database import get_db
+from app.models.chat import ChatMessage
 from app.models.user import User
 from app.services.agent_service import get_agent_executor
 from app.services.farm_service import FarmService
@@ -41,6 +44,10 @@ class AgentChatRequest(BaseModel):
             "Pass the last 4-6 messages so the agent can resolve 'yes/no' "
             "replies back to the action it proposed in a prior turn."
         ),
+    )
+    session_id: Optional[UUID4] = Field(
+        default=None,
+        description="Active chat session ID. When provided, user and agent messages are persisted to the DB.",
     )
 
 
@@ -124,6 +131,49 @@ def agent_chat(
         if raw_name and raw_name not in seen:
             seen.add(raw_name)
             tools_used.append(_TOOL_LABELS.get(raw_name, raw_name))
+
+    # Persist messages to the chat session when a session_id is provided.
+    # Strip context tags from the user input so only clean text is stored.
+    if request.session_id:
+        try:
+            clean_user_text = request.user_input.split("\n\n[Active Farm ID:")[0].strip()
+            agent_output    = result.get("output", "")
+            # Auto-briefing trigger messages (sent by the dashboard on farm load)
+            # must not appear in chat history — only save the agent's response.
+            is_auto_briefing = clean_user_text.startswith("I just opened")
+            if clean_user_text and agent_output:
+                now = datetime.utcnow()
+                if not is_auto_briefing:
+                    db.add(ChatMessage(
+                        session_id=request.session_id,
+                        role="user",
+                        content=clean_user_text,
+                        created_at=now,
+                    ))
+                db.add(ChatMessage(
+                    session_id=request.session_id,
+                    role="assistant",
+                    content=agent_output,
+                    created_at=now,
+                ))
+                # Bump session updated_at so it sorts to top of the list
+                from app.models.chat import ChatSession
+                session_row = db.query(ChatSession).filter(
+                    ChatSession.id == request.session_id,
+                    ChatSession.user_id == current_user.id,
+                ).first()
+                if session_row:
+                    if not session_row.title:
+                        session_row.title = (
+                            "Farm Briefing" if is_auto_briefing
+                            else clean_user_text[:60]
+                        )
+                    session_row.updated_at = now
+                    db.add(session_row)
+                db.commit()
+        except Exception as persist_exc:
+            logger.warning("Failed to persist agent messages to session: %s", persist_exc)
+            db.rollback()
 
     return AgentChatResponse(
         output=result.get("output", ""),
