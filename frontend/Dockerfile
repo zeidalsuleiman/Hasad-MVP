@@ -1,5 +1,8 @@
 FROM node:18-alpine
 
+# Patch all Alpine OS packages to eliminate known CVEs before anything is installed
+RUN apk upgrade --no-cache
+
 WORKDIR /app
 
 # Create persistent node_modules volume location
