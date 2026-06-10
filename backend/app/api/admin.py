@@ -188,7 +188,7 @@ def get_all_system_master_data(
                 f.id,
                 f.name,
                 f.user_id,
-                f.is_irrigating,
+                f.irrigation_status AS is_irrigating,
                 f.area_dunum,
                 COALESCE(u.full_name, split_part(u.email, '@', 1)) AS owner_username,
                 ir.net_irrigation_mm AS latest_net_mm
@@ -328,12 +328,12 @@ def get_platform_analytics(
     try:
         r = db.execute(text("""
             SELECT
-                (SELECT COUNT(*)              FROM users)                          AS total_users,
-                (SELECT COUNT(*)              FROM users  WHERE role = 'admin')    AS admin_count,
-                (SELECT COUNT(*)              FROM users  WHERE is_verified = true) AS verified_users,
-                (SELECT COUNT(*)              FROM farms)                          AS total_farms,
-                (SELECT COUNT(*)              FROM farms  WHERE is_irrigating = true) AS active_irrigations,
-                (SELECT COUNT(*)              FROM chat_sessions)                  AS total_ai_sessions
+                (SELECT COUNT(*)              FROM users)                               AS total_users,
+                (SELECT COUNT(*)              FROM users  WHERE role = 'admin')         AS admin_count,
+                (SELECT COUNT(*)              FROM users  WHERE is_verified = true)     AS verified_users,
+                (SELECT COUNT(*)              FROM farms)                               AS total_farms,
+                (SELECT COUNT(*)              FROM farms  WHERE irrigation_status = true) AS active_irrigations,
+                (SELECT COUNT(*)              FROM chat_sessions)                       AS total_ai_sessions
         """)).fetchone()
         analytics["overview"] = {
             "total_users":         int(r[0] or 0),
@@ -481,16 +481,29 @@ def get_irrigation_telemetry(
     _admin: User = Depends(get_current_admin_user),
 ):
     """
-    Returns all currently-active irrigation cycles.
+    Returns all currently-active irrigation cycles with owner attribution.
 
-    Primary source: the in-process session registry (_active_sessions) which
-    holds precise countdown timers.
-
-    Fallback: any farm with is_irrigating = true in the DB that is NOT in the
-    registry (e.g. server was restarted mid-cycle, or irrigation was started
-    before the tracker was deployed) is included with timer_available = false
-    so the admin table can show "Active" instead of "tracking…".
+    Primary source: the in-process session registry (_active_sessions).
+    Fallback: any farm with irrigation_status = true in the DB that is NOT in
+    the registry is included with timer_available = false.
     """
+    # Pre-fetch all currently-irrigating farms with their owner names in one query
+    db_active: dict[str, dict] = {}
+    try:
+        rows = db.execute(text("""
+            SELECT
+                f.id::text,
+                f.name,
+                COALESCE(u.full_name, split_part(u.email, '@', 1)) AS owner_name
+            FROM farms f
+            JOIN users u ON f.user_id = u.id
+            WHERE f.irrigation_status = true
+        """)).fetchall()
+        for row in rows:
+            db_active[str(row[0])] = {"name": str(row[1]), "owner_name": str(row[2])}
+    except Exception as e:
+        logger.warning("Telemetry DB query failed: %s", e)
+
     now = datetime.utcnow()
     result = []
 
@@ -509,9 +522,11 @@ def get_irrigation_telemetry(
             min(100.0, (elapsed / s.total_duration_seconds) * 100), 1
         ) if s.total_duration_seconds > 0 else 0.0
         water_left_liters = max(0, int((time_left / 60) * s.flow_rate_lpm))
+        owner_name = db_active.get(s.farm_id, {}).get("owner_name", "")
         result.append({
             "farm_id":                s.farm_id,
             "farm_name":              s.farm_name,
+            "owner_name":             owner_name,
             "time_left_seconds":      time_left,
             "total_duration_seconds": s.total_duration_seconds,
             "water_left_liters":      water_left_liters,
@@ -520,29 +535,19 @@ def get_irrigation_telemetry(
             "timer_available":        True,
         })
 
-    # DB fallback — pick up farms that are ON but have no in-memory timer
-    try:
-        rows = db.execute(
-            text("""
-                SELECT f.id::text, f.name
-                FROM farms f
-                WHERE f.is_irrigating = true
-            """)
-        ).fetchall()
-        for row in rows:
-            fid = str(row[0])
-            if fid not in tracked_ids:
-                result.append({
-                    "farm_id":                fid,
-                    "farm_name":              str(row[1]),
-                    "time_left_seconds":      None,
-                    "total_duration_seconds": None,
-                    "water_left_liters":      None,
-                    "progress_pct":           None,
-                    "flow_rate_lpm":          50,
-                    "timer_available":        False,
-                })
-    except Exception as e:
-        logger.warning("Telemetry DB fallback failed: %s", e)
+    # DB fallback — farms active in DB but not in the in-memory timer registry
+    for fid, info in db_active.items():
+        if fid not in tracked_ids:
+            result.append({
+                "farm_id":                fid,
+                "farm_name":              info["name"],
+                "owner_name":             info["owner_name"],
+                "time_left_seconds":      None,
+                "total_duration_seconds": None,
+                "water_left_liters":      None,
+                "progress_pct":           None,
+                "flow_rate_lpm":          50,
+                "timer_available":        False,
+            })
 
     return result

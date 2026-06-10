@@ -240,7 +240,27 @@ async def farmer_direct_irrigation(
             background_tasks.add_task(
                 auto_close_valves_worker, farm_id_str, farm_name_str, duration_seconds
             )
-            register_irrigation_session(farm_id_str, farm_name_str, duration_seconds)
+            # Calculate real flow rate from latest irrigation recommendation
+            flow_rate_lpm = 50.0
+            try:
+                from app.models.irrigation import IrrigationRecommendation as _IrrigRec
+                from app.services.irrigation_service import IrrigationService as _IS
+                latest = (
+                    db.query(_IrrigRec)
+                    .filter(_IrrigRec.farm_id == farm.id)
+                    .order_by(_IrrigRec.created_at.desc())
+                    .first()
+                )
+                if latest and latest.net_irrigation_mm and latest.net_irrigation_mm > 0 and farm.area_dunum:
+                    eff       = _IS.get_irrigation_efficiency(farm.irrigation_method)
+                    gross_mm  = latest.net_irrigation_mm / eff
+                    total_L   = gross_mm * farm.area_dunum
+                    dur_min   = payload.duration_minutes or _IS.estimate_duration_minutes(gross_mm, farm.irrigation_method)
+                    if dur_min > 0:
+                        flow_rate_lpm = round(total_L / dur_min, 1)
+            except Exception:
+                pass
+            register_irrigation_session(farm_id_str, farm_name_str, duration_seconds, flow_rate_lpm)
         else:
             deregister_irrigation_session(farm_id_str)
 

@@ -45,7 +45,7 @@ const FEATURES = [
     title: "AI Assistant",
     description:
       "Grounded agricultural advice tailored to your specific farm, crops, and local conditions.",
-    bullets: ["24/7 availability", "Farm-aware context", "Arabic & English"],
+    bullets: ["24/7 availability", "Farm-aware context", "Executes irrigation with your consent"],
   },
   {
     Icon: IconDrop,
@@ -59,13 +59,13 @@ const FEATURES = [
     title: "Disease Prediction",
     description:
       "Proactive risk assessments powered by real-time weather data to protect your yield before damage occurs.",
-    bullets: ["Multi-pathogen models", "Early-warning alerts", "Actionable guidance"],
+    bullets: ["Trained disease risk model", "Early-warning alerts", "Actionable guidance"],
   },
 ];
 
 const STEPS = [
   { n: "1", title: "Register", sub: "Create your account in seconds" },
-  { n: "2", title: "Map Farm", sub: "Pin your location and set boundaries" },
+  { n: "2", title: "Map Farm", sub: "Enter coordinates and farm area" },
   { n: "3", title: "Configure Crop", sub: "Select variety and growth stage" },
   { n: "4", title: "Start Monitoring", sub: "Get live insights and recommendations" },
 ];
@@ -203,7 +203,7 @@ export default function Welcome() {
       <footer style={S.footer}>
         <img src={logo} alt="HASAD" style={S.footerLogo} />
         <p style={S.footerText}>
-          Built for the Jordan Valley · FAO-56 · Penman-Monteith · ML Disease Engine · RAG Assistant
+          Built for the Jordan Valley · FAO-56 · Penman-Monteith · ML Disease Engine · Agentic AI
         </p>
         <p style={S.footerCopy}>© {new Date().getFullYear()} HASAD. Graduation Project.</p>
       </footer>

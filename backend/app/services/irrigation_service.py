@@ -740,6 +740,43 @@ class IrrigationService:
 
         return recommendation_text, assumptions
 
+    # ── Duration estimation ──────────────────────────────────────────────────
+    # Typical application rates per irrigation method (mm of water applied per hour)
+    APPLICATION_RATE_MM_PER_HOUR: Dict[str, float] = {
+        "drip":                3.0,
+        "trickle":             3.0,
+        "micro drip":          2.5,
+        "sprinkler":           10.0,
+        "overhead":            10.0,
+        "overhead sprinkler":  10.0,
+        "flood":               15.0,
+        "surface":             15.0,
+        "furrow":              15.0,
+        "basin":               12.0,
+        "subsurface":          2.5,
+    }
+    DEFAULT_APPLICATION_RATE = 5.0  # mm/hour (general fallback)
+
+    @staticmethod
+    def estimate_duration_minutes(
+        gross_irrigation_mm: float,
+        irrigation_method: Optional[str],
+    ) -> int:
+        """
+        Estimate irrigation run time in minutes from gross application depth.
+
+        Duration = gross_mm / application_rate_mm_per_hour × 60
+        Clamped to [5, 180] minutes so the result is always actionable.
+        """
+        if gross_irrigation_mm <= 0:
+            return 0
+        method_key = (irrigation_method or "").strip().lower()
+        rate = IrrigationService.APPLICATION_RATE_MM_PER_HOUR.get(
+            method_key, IrrigationService.DEFAULT_APPLICATION_RATE
+        )
+        duration_minutes = (gross_irrigation_mm / rate) * 60
+        return max(5, min(180, round(duration_minutes)))
+
     # ── Crop Kc (kept for backward compatibility) ───────────────────────────
     @staticmethod
     def get_crop_kc(

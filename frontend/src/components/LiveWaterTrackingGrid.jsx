@@ -81,6 +81,7 @@ export default function LiveWaterTrackingGrid() {
           .map((item) => ({
             farm_id:              item.farm_id,
             farm_name:            item.farm_name,
+            owner_name:           item.owner_name ?? "",
             endTimeMs:            snap + item.time_left_seconds * 1000,
             totalDurationSeconds: item.total_duration_seconds,
             flow_rate_lpm:        item.flow_rate_lpm ?? 50,
@@ -133,6 +134,7 @@ export default function LiveWaterTrackingGrid() {
             <TelemetryCard
               key={session.farm_id}
               farmName={session.farm_name}
+              ownerName={session.owner_name}
               timeLeft={timeLeft}
               waterLeft={waterLeft}
               pct={pct}
@@ -148,7 +150,7 @@ export default function LiveWaterTrackingGrid() {
 }
 
 // ── Individual farm card ───────────────────────────────────────────────────────
-function TelemetryCard({ farmName, timeLeft, waterLeft, pct, flowRate, almostDone, done }) {
+function TelemetryCard({ farmName, ownerName, timeLeft, waterLeft, pct, flowRate, almostDone, done }) {
   const barBg = done
     ? "#10B981"
     : almostDone
@@ -170,6 +172,15 @@ function TelemetryCard({ farmName, timeLeft, waterLeft, pct, flowRate, almostDon
           <h3 style={{ ...S.farmName, color: done ? "#065F46" : "#FFFFFF" }}>
             {farmName}
           </h3>
+          {ownerName && (
+            <p style={{
+              margin: "4px 0 0", fontSize: 11, fontWeight: 500,
+              color: done ? "#6EE7B7" : "rgba(186,230,253,0.6)",
+              letterSpacing: "0.02em",
+            }}>
+              Farmer: {ownerName}
+            </p>
+          )}
         </div>
 
         {/* Pulsing water-drop icon */}

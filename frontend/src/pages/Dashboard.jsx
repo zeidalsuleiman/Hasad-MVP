@@ -496,6 +496,9 @@ export default function Dashboard() {
           ? { ...s, title: s.title || text.slice(0, 60), updated_at: new Date().toISOString() }
           : s
       ));
+
+      // Immediately sync irrigation status — the agent may have toggled the valve
+      fetchIrrigationStatus(selectedFarm.id);
     } catch (err) {
       setChatErr(err.message);
       setMessages(prev => prev.filter(m => m.id !== "__opt__" && m.id !== "__thinking__"));

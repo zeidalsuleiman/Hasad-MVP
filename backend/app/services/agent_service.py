@@ -237,8 +237,9 @@ _SYSTEM_PROMPT = (
     "soil moisture. All three parameters are optional — pass only the values you have "
     "(user-supplied or fetched); omit the rest and the tool will use safe Jordan defaults.\n"
     "  • toggle_irrigation_system     — starts or stops the irrigation system for a farm. "
-    "Accepts an optional duration_minutes (default 15). The system shuts off automatically "
-    "after the specified duration. "
+    "Duration is calculated automatically from the farm's actual irrigation needs (ET₀, crop, soil). "
+    "You may pass duration_minutes only if the user explicitly requested a specific run time. "
+    "The system shuts off automatically after the cycle completes. "
     "⚠ REQUIRES EXPLICIT USER CONSENT BEFORE CALLING. See IRRIGATION ACTUATOR rules below.\n\n"
 
     # ── Workflow ───────────────────────────────────────────────────────────────
@@ -281,20 +282,26 @@ _SYSTEM_PROMPT = (
     "  STEP 1 — Explain and ask: after analysing sensor data, explain WHY irrigation is "
     "needed (cite ET₀, soil moisture, temperature, crop stage). End with EXACTLY: "
     "'I recommend starting the irrigation. Should I proceed?'\n"
-    "  Do NOT call toggle_irrigation_system in STEP 1.\n\n"
+    "  Do NOT call toggle_irrigation_system in STEP 1.\n"
+    "  Do NOT add 'Please respond with yes or no' or any format instruction after asking — "
+    "just end the message naturally with the question.\n\n"
     "  STEP 2 — Execute on consent: if the conversation history shows you already asked "
     "'Should I proceed?' AND the user's current message is any affirmative "
     "('yes', 'ok', 'go', 'proceed', 'start it', 'نعم', 'تفضل', 'شغّل') — "
     "IMMEDIATELY call toggle_irrigation_system(farm_id=<id>, command='START', "
     "duration_minutes=<user value or 15>). Do NOT explain again, do NOT ask again.\n"
     "  If the user says 'No', 'Wait', or asks a question — do NOT call the tool.\n\n"
-    "RESOLVING 'yes' / SHORT AFFIRMATIVES:\n"
-    "  When the user sends a short reply like 'yes', 'ok', 'go ahead' — look at the "
-    "conversation history to determine what they are confirming:\n"
-    "  • If the previous assistant message asked 'Should I proceed?' about starting "
-    "irrigation → call toggle_irrigation_system(command='START').\n"
-    "  • If the previous assistant message asked about stopping → call "
-    "toggle_irrigation_system(command='STOP').\n"
+    "RESOLVING CONSENT — SHORT AFFIRMATIVES AND DIRECT COMMANDS:\n"
+    "  • If the previous assistant message asked for consent to start irrigation "
+    "(contained 'Should I proceed?', 'need your consent', 'shall I start', 'confirm', etc.) "
+    "AND the user replies with ANY affirmative ('yes', 'ok', 'go ahead', 'start the irrigation', "
+    "'start irrigation', 'begin irrigation', 'irrigate', 'turn it on', 'نعم', 'تفضل', 'شغّل') "
+    "→ IMMEDIATELY call toggle_irrigation_system(command='START'). No further explanation needed.\n"
+    "  • If the user sends a DIRECT command like 'start the irrigation', 'irrigate now', "
+    "'turn on the irrigation', 'begin irrigation' at any point after the agent has already "
+    "presented a recommendation — treat this as explicit consent and call the tool immediately.\n"
+    "  • Never say 'I cannot call the tool without consent' when the user has just said "
+    "'start the irrigation' or any equivalent direct command — that IS the consent.\n"
     "  Always extract the farm_id from the [Active Farm ID: ...] context tag.\n\n"
 
     # ── Crop reference table ───────────────────────────────────────────────────
@@ -482,9 +489,9 @@ class GroqAgentExecutor:
             from app.database import _get_session_maker
             from sqlalchemy import text as sa_text
 
-            target_farm_id = str(args.get("farm_id", "")).strip()
-            cmd            = str(args.get("command", "START")).strip().upper()
-            duration_mins  = int(args.get("duration_minutes") or DEFAULT_DURATION)
+            target_farm_id  = str(args.get("farm_id", "")).strip()
+            cmd             = str(args.get("command", "START")).strip().upper()
+            explicit_dur    = args.get("duration_minutes")  # None = not user-specified
 
             if cmd not in ("START", "STOP"):
                 return json.dumps({"error": f"Invalid command '{cmd}'. Must be START or STOP."})
@@ -493,10 +500,11 @@ class GroqAgentExecutor:
 
             db = _get_session_maker()()
             try:
-                # Validate the farm UUID and retrieve the name for logging.
+                # Fetch farm including irrigation_method and area for calculations.
                 row = db.execute(
                     sa_text(
-                        "SELECT id, name, irrigation_status FROM farms WHERE id = CAST(:fid AS uuid)"
+                        "SELECT id, name, irrigation_status, irrigation_method, area_dunum "
+                        "FROM farms WHERE id = CAST(:fid AS uuid)"
                     ),
                     {"fid": target_farm_id},
                 ).fetchone()
@@ -504,8 +512,52 @@ class GroqAgentExecutor:
                 if row is None:
                     return json.dumps({"error": f"Farm '{target_farm_id}' not found."})
 
-                db_farm_id   = str(row[0])
-                db_farm_name = str(row[1])
+                db_farm_id    = str(row[0])
+                db_farm_name  = str(row[1])
+                db_irr_method = row[3]
+                db_area_dunum = row[4]
+
+                # ── Duration + flow rate: derive from latest irrigation recommendation
+                # so every farm gets physically meaningful numbers.
+                duration_mins  = DEFAULT_DURATION
+                flow_rate_lpm  = 50.0   # fallback — overwritten below when data exists
+                gross_mm_used  = None
+
+                if is_active:
+                    if explicit_dur is not None:
+                        duration_mins = int(explicit_dur)
+                    else:
+                        try:
+                            from app.models.irrigation import IrrigationRecommendation as _IrrigRec
+                            from app.services.irrigation_service import IrrigationService as _IS
+                            latest = (
+                                db.query(_IrrigRec)
+                                .filter(_IrrigRec.farm_id == row[0])
+                                .order_by(_IrrigRec.created_at.desc())
+                                .first()
+                            )
+                            if latest and latest.net_irrigation_mm and latest.net_irrigation_mm > 0:
+                                eff           = _IS.get_irrigation_efficiency(db_irr_method)
+                                gross_mm_used = latest.net_irrigation_mm / eff
+                                duration_mins = _IS.estimate_duration_minutes(gross_mm_used, db_irr_method)
+                                logger.info(
+                                    "Dynamic duration for farm '%s': %.2f mm gross → %d min (%s)",
+                                    db_farm_name, gross_mm_used, duration_mins, db_irr_method or "default",
+                                )
+                        except Exception as _de:
+                            logger.warning("Dynamic duration fallback to %d min: %s", DEFAULT_DURATION, _de)
+
+                    # Flow rate = total water volume / duration
+                    # 1 mm over 1 dunum (1000 m²) = 1000 L  →  total_L = gross_mm * area_dunum * 1000 / 1000 = gross_mm * area_dunum
+                    if gross_mm_used and db_area_dunum and db_area_dunum > 0 and duration_mins > 0:
+                        total_liters = gross_mm_used * db_area_dunum * 1000 / 1000  # = gross_mm * area_dunum (L)
+                        flow_rate_lpm = round(total_liters / duration_mins, 1)
+                        logger.info(
+                            "Flow rate for farm '%s': %.0f L / %d min = %.1f L/min",
+                            db_farm_name, total_liters, duration_mins, flow_rate_lpm,
+                        )
+                else:
+                    duration_mins = 0
 
                 db.execute(
                     sa_text("UPDATE farms SET irrigation_status = :state WHERE id = CAST(:fid AS uuid)"),
@@ -536,7 +588,7 @@ class GroqAgentExecutor:
                 # Register in live telemetry tracker
                 try:
                     from app.api.admin import register_irrigation_session
-                    register_irrigation_session(db_farm_id, db_farm_name, duration_secs)
+                    register_irrigation_session(db_farm_id, db_farm_name, duration_secs, flow_rate_lpm)
                 except Exception as _te:
                     logger.warning("Telemetry registration failed: %s", _te)
                 return json.dumps({
@@ -606,20 +658,87 @@ class GroqAgentExecutor:
 
         intermediate_steps = []
 
-        # ── Consent detection: if the previous assistant message asked
-        # "Should I proceed?" and the user's reply is an affirmative, force
-        # the irrigation tool call directly instead of looping through the LLM.
-        # This makes the consent gate deterministic — llama-3.3 is not reliable
-        # enough to execute the tool on its own after multiple "yes" messages.
-        _AFFIRMATIVES = {
+        # ── STOP bypass: detect stop intent directly and force the tool call.
+        # The LLM sometimes says "stopping now" without actually calling the tool.
+        # This bypass makes STOP deterministic — never trust the LLM for hardware commands.
+        _STOP_INTENTS = {
+            "stop", "stop it", "turn off", "halt", "shut down", "stop irrigation",
+            "stop the irrigation", "turn off irrigation", "shut it off", "off",
+            "kill it", "cancel", "stop now", "turn it off", "enough",
+            "أوقف", "وقف", "إيقاف", "إيقاف الري",
+        }
+
+        # Strip context tags to get clean user intent
+        _clean = re.sub(r'\[.*?\]', '', current_input, flags=re.DOTALL)
+        _clean = re.sub(r'Active Farm ID\s*:.*', '', _clean, flags=re.IGNORECASE)
+        _clean = re.sub(r'User ID\s*:.*', '', _clean, flags=re.IGNORECASE)
+        _clean = re.sub(r'User question\s*:', '', _clean, flags=re.IGNORECASE)
+        _clean_intent = _clean.strip().lower()
+
+        _is_active = "active (currently irrigating)" in current_input.lower()
+
+        if _clean_intent in _STOP_INTENTS and _is_active:
+            farm_id_match = re.search(
+                r'Active Farm ID\s*[:\s]+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})',
+                current_input,
+                re.IGNORECASE,
+            )
+            if farm_id_match:
+                stop_farm_id = farm_id_match.group(1)
+                logger.info("Stop intent detected — forcing toggle_irrigation_system STOP for farm %s", stop_farm_id)
+                log_to_dashboard_sync("🛑 Farmer requested STOP — executing irrigation STOP command.", "LOG")
+                observation = self._call_tool("toggle_irrigation_system", {
+                    "farm_id": stop_farm_id,
+                    "command": "STOP",
+                })
+                ctx_name_match = re.search(r'\[Active Farm Name:\s*([^\]]+)\]', current_input)
+                ctx_farm_name = ctx_name_match.group(1).strip() if ctx_name_match else "your farm"
+                try:
+                    obs_data = json.loads(observation)
+                    farm_name = obs_data.get("farm_name") or ctx_farm_name
+                except Exception:
+                    farm_name = ctx_farm_name
+                return {
+                    "output": f"Irrigation stopped for **{farm_name}**.",
+                    "intermediate_steps": [
+                        (SimpleNamespace(tool="toggle_irrigation_system"), observation)
+                    ],
+                }
+
+        # ── START bypass — two tiers:
+        #   Tier 1: DIRECT COMMANDS — always trigger irrigation regardless of prior context.
+        #           "start the irrigation" / "irrigate" are unambiguous commands on their own.
+        #   Tier 2: AMBIGUOUS AFFIRMATIVES — "yes", "ok", etc. only trigger when the agent
+        #           previously asked for consent (to avoid false positives).
+        _DIRECT_START = {
+            "start the irrigation", "start irrigation", "begin irrigation",
+            "irrigate", "irrigate now", "turn on irrigation", "turn it on",
+            "irrigate today", "start irrigating", "run irrigation",
+            "شغّل الري", "ابدأ الري", "شغل", "ابدأ",
+        }
+        _AMBIGUOUS_AFFIRMATIVES = {
             "yes", "ok", "okay", "go", "proceed", "start", "start it",
             "go ahead", "do it", "sure", "yep", "yeah", "y", "please", "go on",
-            "نعم", "تفضل", "شغّل", "حسناً",
+            "let's start", "lets start",
+            "نعم", "تفضل", "حسناً",
         }
+        # Phrases that indicate the agent was asking for irrigation consent
+        _CONSENT_ASKS = (
+            "should i proceed",
+            "need your consent",
+            "need your explicit consent",
+            "would you like to proceed",
+            "shall i start",
+            "would you like me to start",
+            "confirm",
+        )
         prev_assistant_content = next(
             (m["content"] for m in reversed(messages) if m.get("role") == "assistant"),
             "",
         )
+        prev_lower = prev_assistant_content.lower()
+        agent_asked_for_consent = any(phrase in prev_lower for phrase in _CONSENT_ASKS)
+
         # Strip context tags / metadata injected by the backend and frontend
         clean_intent = re.sub(r'\[.*?\]', '', current_input)
         clean_intent = re.sub(r'Active Farm ID\s*:.*', '', clean_intent, flags=re.IGNORECASE)
@@ -627,10 +746,13 @@ class GroqAgentExecutor:
         clean_intent = re.sub(r'User question\s*:', '', clean_intent, flags=re.IGNORECASE)
         clean_intent = clean_intent.strip().lower()
 
-        if (
-            "should i proceed" in prev_assistant_content.lower()
-            and clean_intent in _AFFIRMATIVES
-        ):
+        # Combine: direct commands always fire; ambiguous affirmatives only fire with prior consent
+        _is_start_intent = (
+            clean_intent in _DIRECT_START
+            or (clean_intent in _AMBIGUOUS_AFFIRMATIVES and agent_asked_for_consent)
+        )
+
+        if _is_start_intent:
             farm_id_match = re.search(
                 r'Active Farm ID\s*[:\s]+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})',
                 current_input,
@@ -649,7 +771,6 @@ class GroqAgentExecutor:
                 observation = self._call_tool("toggle_irrigation_system", {
                     "farm_id": consent_farm_id,
                     "command": "START",
-                    "duration_minutes": DEFAULT_DURATION,
                 })
                 # Extract farm name from context tag as a reliable fallback
                 ctx_name_match = re.search(

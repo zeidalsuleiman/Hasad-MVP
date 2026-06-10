@@ -243,7 +243,7 @@ export default function Auth() {
     return (
       <div style={styles.wrap}>
         <div style={styles.card}>
-          <img src={logo} alt="HASAD" style={styles.logo} />
+          <div style={styles.logoWrap}><img src={logo} alt="HASAD" style={styles.logo} /></div>
           <h2 style={styles.title}>Check Your Email</h2>
           <p style={styles.subtitle}>
             We sent a 6-digit code to <strong>{pendingEmail}</strong>
@@ -291,7 +291,7 @@ export default function Auth() {
     return (
       <div style={styles.wrap}>
         <div style={styles.card}>
-          <img src={logo} alt="HASAD" style={styles.logo} />
+          <div style={styles.logoWrap}><img src={logo} alt="HASAD" style={styles.logo} /></div>
           <h2 style={styles.title}>Two-Factor Authentication</h2>
           <p style={styles.subtitle}>Enter your authenticator code to continue</p>
 
@@ -519,7 +519,8 @@ const styles = {
     padding: "26px 26px 18px",
     textAlign: "center",
   },
-  logo:     { width: "clamp(120px, 20vw, 180px)", height: "auto", objectFit: "contain", marginBottom: 16 },
+  logoWrap: { display: "flex", justifyContent: "center", marginBottom: 16 },
+  logo:     { height: 72, width: "auto", objectFit: "contain" },
   title:    { margin: "6px 0 4px", fontSize: 22 },
   subtitle: { margin: 0, color: "var(--muted)", fontSize: 13 },
 
