@@ -36,12 +36,11 @@ def test_llm_chat_success(client, authenticated_user, test_farm, mock_llm_respon
         assert data["tokens_used"] == 42
 
 
-def test_llm_chat_without_api_key(client, authenticated_user, test_farm, monkeypatch):
-    """Test LLM chat when API key is not configured."""
-    # Temporarily remove the API key to simulate missing config
-    monkeypatch.setattr(settings, "anthropic_api_key", None)
-
-    response = client.post(
+def test_llm_chat_without_api_key(client, authenticated_user, test_farm):
+    """Test LLM chat returns 503 when the LLM raises (simulates missing API key)."""
+    with patch("app.services.assistant_service.LLMProvider.complete",
+               side_effect=ValueError("GROQ_API_KEY not set")):
+        response = client.post(
             "/api/v1/assistant/chat",
             json={
                 "farm_id": test_farm["id"],

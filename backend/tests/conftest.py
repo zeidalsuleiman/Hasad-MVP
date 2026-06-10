@@ -1,5 +1,6 @@
 import pytest
 import os
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -22,6 +23,14 @@ engine = create_engine(
     poolclass=StaticPool,
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(autouse=True)
+def mock_email_sending():
+    """Prevent real SMTP calls in CI — email delivery is tested separately."""
+    with patch("app.services.auth_service.send_verification_email"), \
+         patch("app.services.auth_service.send_password_reset_email"):
+        yield
 
 
 @pytest.fixture
@@ -135,6 +144,14 @@ def authenticated_user_2(client, db_session):
         email="second@example.com",
         password="SecurePass456!",
     )
+
+
+@pytest.fixture
+def create_verified_user(db_session):
+    """Return a callable that inserts a pre-verified user and returns their JWT token."""
+    def _create(full_name, email, password):
+        return _make_verified_user(db_session, full_name, email, password)
+    return _create
 
 
 @pytest.fixture

@@ -13,8 +13,8 @@ from app.core.security import (
 class TestAccountActivation:
     """Tests for account activation flow."""
 
-    def test_register_returns_activation_token(self, client):
-        """Test that registration returns an activation token in debug mode."""
+    def test_register_returns_pending_verification(self, client):
+        """Test that registration returns email and pending-verification status."""
         user_data = {
             "full_name": "Test User",
             "email": "test@example.com",
@@ -24,76 +24,12 @@ class TestAccountActivation:
         assert response.status_code == 201
 
         data = response.json()
-        assert "access_token" in data
-        assert "user" in data
-        assert "activation_token" in data  # Available in debug mode
-        assert "requires_activation" in data
+        assert data["email"] == user_data["email"]
+        assert data["requires_verification"] is True
+        assert "message" in data
 
-    def test_register_user_defaults_to_verified(self, client):
-        """Test that users are verified by default when activation is not required."""
-        user_data = {
-            "full_name": "Test User",
-            "email": "test@example.com",
-            "password": "SecurePass123!",
-        }
-        response = client.post("/api/v1/auth/register", json=user_data)
-        assert response.status_code == 201
-
-        # Verify user data
-        token = response.json()["access_token"]
-        me_response = client.get(
-            "/api/v1/auth/me",
-            headers={"Authorization": f"Bearer {token}"}
-        )
-        assert me_response.status_code == 200
-        assert me_response.json()["is_verified"] is True
-
-    def test_activate_account_with_valid_token(self, client, monkeypatch):
-        """Test activating an account with a valid token."""
-        # First register with activation required
-        import os
-        monkeypatch.setenv("ACTIVATION_REQUIRED", "true")
-
-        user_data = {
-            "full_name": "Test User",
-            "email": "test@example.com",
-            "password": "SecurePass123!",
-        }
-        register_response = client.post("/api/v1/auth/register", json=user_data)
-        activation_token = register_response.json()["activation_token"]
-
-        # Activate account
-        activate_response = client.post(
-            "/api/v1/auth/activate",
-            json={"token": activation_token}
-        )
-        assert activate_response.status_code == 200
-        assert "Account activated successfully" in activate_response.json()["message"]
-
-        # Verify user is now verified
-        token = register_response.json()["access_token"]
-        me_response = client.get(
-            "/api/v1/auth/me",
-            headers={"Authorization": f"Bearer {token}"}
-        )
-        assert me_response.status_code == 200
-        assert me_response.json()["is_verified"] is True
-
-    def test_activate_account_with_invalid_token(self, client):
-        """Test activating an account with an invalid token."""
-        response = client.post(
-            "/api/v1/auth/activate",
-            json={"token": "invalid_token"}
-        )
-        assert response.status_code == 400
-        assert "Invalid activation token" in response.json()["detail"]
-
-    def test_login_with_unverified_account(self, client, monkeypatch):
-        """Test that unverified users cannot login when activation is required."""
-        import os
-        monkeypatch.setenv("ACTIVATION_REQUIRED", "true")
-
-        # Register (unverified)
+    def test_registered_user_cannot_login_before_verification(self, client):
+        """Test that a newly registered user cannot login until email is verified."""
         user_data = {
             "full_name": "Test User",
             "email": "test@example.com",
@@ -101,7 +37,73 @@ class TestAccountActivation:
         }
         client.post("/api/v1/auth/register", json=user_data)
 
-        # Try to login without activation
+        login_response = client.post(
+            "/api/v1/auth/login",
+            json={"email": user_data["email"], "password": user_data["password"]}
+        )
+        assert login_response.status_code == 403
+        assert "verify" in login_response.json()["detail"].lower()
+
+    def test_verify_email_with_valid_otp(self, client, db_session):
+        """Test verifying email with a valid OTP produced during registration."""
+        from app.models.user import User
+        from app.core.security import get_password_hash, hash_token, generate_otp
+        from datetime import datetime, timedelta, timezone
+
+        otp = generate_otp()
+        user = User(
+            full_name="Test User",
+            email="activate@example.com",
+            password_hash=get_password_hash("SecurePass123!"),
+            is_verified=False,
+            activation_token_hash=hash_token(otp),
+            activation_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        db_session.add(user)
+        db_session.commit()
+
+        response = client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "activate@example.com", "code": otp}
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert "access_token" in data
+        assert data["user"]["is_verified"] is True
+
+    def test_verify_email_with_invalid_otp(self, client, db_session):
+        """Test that email verification fails with an incorrect OTP."""
+        from app.models.user import User
+        from app.core.security import get_password_hash, hash_token, generate_otp
+        from datetime import datetime, timedelta, timezone
+
+        otp = generate_otp()
+        user = User(
+            full_name="Test User",
+            email="activate2@example.com",
+            password_hash=get_password_hash("SecurePass123!"),
+            is_verified=False,
+            activation_token_hash=hash_token(otp),
+            activation_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        db_session.add(user)
+        db_session.commit()
+
+        response = client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "activate2@example.com", "code": "000000"}
+        )
+        assert response.status_code == 400
+
+    def test_login_with_unverified_account(self, client):
+        """Test that unverified users cannot login."""
+        user_data = {
+            "full_name": "Test User",
+            "email": "test@example.com",
+            "password": "SecurePass123!",
+        }
+        client.post("/api/v1/auth/register", json=user_data)
+
         login_response = client.post(
             "/api/v1/auth/login",
             json={"email": "test@example.com", "password": "SecurePass123!"}
@@ -114,27 +116,24 @@ class TestPasswordReset:
     """Tests for password reset flow."""
 
     def test_forgot_password_returns_success_for_existing_email(self, client, test_user_data):
-        """Test that forgot password returns success for existing email."""
-        # First register
+        """Test that forgot password returns a generic success message for existing email."""
         client.post("/api/v1/auth/register", json=test_user_data)
 
-        # Request password reset
         response = client.post(
             "/api/v1/auth/forgot-password",
             json={"email": test_user_data["email"]}
         )
         assert response.status_code == 200
-        assert "reset instructions" in response.json()["message"].lower()
+        assert "reset code" in response.json()["message"].lower()
 
     def test_forgot_password_returns_success_for_nonexistent_email(self, client):
-        """Test that forgot password returns success for non-existent email (no enumeration)."""
+        """Test that forgot password returns generic message for unknown email (no enumeration)."""
         response = client.post(
             "/api/v1/auth/forgot-password",
             json={"email": "nonexistent@example.com"}
         )
         assert response.status_code == 200
-        # Generic success message to prevent email enumeration
-        assert "reset instructions" in response.json()["message"].lower()
+        assert "reset code" in response.json()["message"].lower()
 
     def test_reset_password_with_valid_token(self, client, test_user_data):
         """Test resetting password with a valid token."""
@@ -147,17 +146,17 @@ class TestPasswordReset:
         # Note: In actual implementation, you'd need to retrieve the token from logs
         # For now, we'll test the endpoint structure
 
-    def test_reset_password_with_invalid_token(self, client):
-        """Test resetting password with an invalid token."""
+    def test_reset_password_with_invalid_code(self, client):
+        """Test resetting password with a code that doesn't match any user."""
         response = client.post(
             "/api/v1/auth/reset-password",
             json={
-                "token": "invalid_token",
+                "email": "nobody@example.com",
+                "code": "000000",
                 "new_password": "NewSecurePass123!"
             }
         )
         assert response.status_code == 400
-        assert "Invalid reset token" in response.json()["detail"]
 
     def test_reset_password_requires_minimum_length(self, client):
         """Test that password reset enforces minimum password length."""
@@ -462,18 +461,10 @@ class TestTwoFactorAuth:
 class TestLoginWith2FA:
     """Tests for login flow with 2FA."""
 
-    def test_login_returns_requires_2fa_flag(self, client):
-        """Test that login returns requires_2fa flag when 2FA is enabled."""
-        # Register and enable 2FA
-        user_data = {
-            "full_name": "Test User",
-            "email": "test2fa@example.com",
-            "password": "SecurePass123!",
-        }
-        register_response = client.post("/api/v1/auth/register", json=user_data)
-        token = register_response.json()["access_token"]
+    def test_login_returns_requires_2fa_flag(self, client, create_verified_user):
+        """Test that login returns requires_2fa=True when 2FA is enabled."""
+        token = create_verified_user("Test User", "test2fa@example.com", "SecurePass123!")
 
-        # Enable 2FA
         setup_response = client.post(
             "/api/v1/auth/2fa/setup",
             headers={"Authorization": f"Bearer {token}"}
@@ -482,34 +473,23 @@ class TestLoginWith2FA:
 
         import pyotp
         totp = pyotp.TOTP(secret)
-        valid_code = totp.now()
-
         client.post(
             "/api/v1/auth/2fa/enable",
-            json={"totp_secret": secret, "verification_code": valid_code},
+            json={"totp_secret": secret, "verification_code": totp.now()},
             headers={"Authorization": f"Bearer {token}"}
         )
 
-        # Login
         login_response = client.post(
             "/api/v1/auth/login",
-            json={"email": user_data["email"], "password": user_data["password"]}
+            json={"email": "test2fa@example.com", "password": "SecurePass123!"}
         )
         assert login_response.status_code == 200
         assert login_response.json()["requires_2fa"] is True
 
-    def test_login_with_2fa_and_totp_code(self, client):
-        """Test login with 2FA using TOTP code."""
-        # Register and enable 2FA
-        user_data = {
-            "full_name": "Test User",
-            "email": "test2fa2@example.com",
-            "password": "SecurePass123!",
-        }
-        register_response = client.post("/api/v1/auth/register", json=user_data)
-        token = register_response.json()["access_token"]
+    def test_login_with_2fa_and_totp_code(self, client, create_verified_user):
+        """Test completing login with a TOTP code via the /login/2fa endpoint."""
+        token = create_verified_user("Test User", "test2fa2@example.com", "SecurePass123!")
 
-        # Enable 2FA
         setup_response = client.post(
             "/api/v1/auth/2fa/setup",
             headers={"Authorization": f"Bearer {token}"}
@@ -518,20 +498,17 @@ class TestLoginWith2FA:
 
         import pyotp
         totp = pyotp.TOTP(secret)
-        valid_code = totp.now()
-
         client.post(
             "/api/v1/auth/2fa/enable",
-            json={"totp_secret": secret, "verification_code": valid_code},
+            json={"totp_secret": secret, "verification_code": totp.now()},
             headers={"Authorization": f"Bearer {token}"}
         )
 
-        # Login with 2FA
         login_2fa_response = client.post(
             "/api/v1/auth/login/2fa",
             json={
-                "email": user_data["email"],
-                "password": user_data["password"],
+                "email": "test2fa2@example.com",
+                "password": "SecurePass123!",
                 "totp_code": totp.now()
             }
         )

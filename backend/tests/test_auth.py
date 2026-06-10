@@ -3,30 +3,21 @@ from fastapi.testclient import TestClient
 
 
 def test_register_user_success(client, test_user_data):
-    """Test successful user registration."""
+    """Test successful user registration returns pending-verification response."""
     response = client.post("/api/v1/auth/register", json=test_user_data)
     assert response.status_code == 201
 
     data = response.json()
-    assert "access_token" in data
-    assert "token_type" in data
-    assert data["token_type"] == "bearer"
-    assert "user" in data
-    assert data["user"]["email"] == test_user_data["email"]
-    assert data["user"]["full_name"] == test_user_data["full_name"]
-    assert data["user"]["role"] == "farmer"
-    assert data["user"]["is_active"] is True
-    assert "password_hash" not in data["user"]
-    assert "password" not in data["user"]
+    assert data["email"] == test_user_data["email"]
+    assert data["requires_verification"] is True
+    assert "message" in data
 
 
 def test_register_duplicate_email(client, test_user_data):
     """Test that duplicate email registration fails."""
-    # First registration
     response = client.post("/api/v1/auth/register", json=test_user_data)
     assert response.status_code == 201
 
-    # Second registration with same email
     response = client.post("/api/v1/auth/register", json=test_user_data)
     assert response.status_code == 400
     assert "Email already registered" in response.json()["detail"]
@@ -43,16 +34,11 @@ def test_register_missing_fields(client):
     assert response.status_code == 422
 
 
-def test_login_success(client, test_user_data):
-    """Test successful login."""
-    # First register
-    client.post("/api/v1/auth/register", json=test_user_data)
+def test_login_success(client, create_verified_user, test_user_data):
+    """Test successful login with a pre-verified user (bypasses email OTP flow)."""
+    create_verified_user(test_user_data["full_name"], test_user_data["email"], test_user_data["password"])
 
-    # Then login
-    login_data = {
-        "email": test_user_data["email"],
-        "password": test_user_data["password"],
-    }
+    login_data = {"email": test_user_data["email"], "password": test_user_data["password"]}
     response = client.post("/api/v1/auth/login", json=login_data)
     assert response.status_code == 200
 
