@@ -225,8 +225,8 @@ async def farmer_direct_irrigation(
         log_action    = "OPENED VALVES 💧" if payload.target_state else "SHUT VALVES 💤"
 
         db.execute(
-            text(f"UPDATE farms SET irrigation_status = {state_str} WHERE id = CAST(:fid AS uuid)"),
-            {"fid": farm_id_str},
+            text("UPDATE farms SET irrigation_status = :state WHERE id = CAST(:fid AS uuid)"),
+            {"state": payload.target_state, "fid": farm_id_str},
         )
         db.commit()
 
