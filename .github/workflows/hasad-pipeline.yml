@@ -84,8 +84,15 @@ jobs:
 # ─────────────────────────────────────────────────────────────────────────────
 # STAGE 3 · DOCKER BUILD → TRIVY SCAN → PUSH
 #   Runs only after Stage 2 passes.
-#   Images are built locally, scanned for CRITICAL fixable CVEs, then pushed.
+#   Builds three images: hasad-backend, hasad-frontend, hasad-db.
+#   Each image is scanned for CRITICAL fixable CVEs before any push occurs.
 #   Push only happens on push events (not PRs), preserving Docker Hub cleanliness.
+#
+#   hasad-db uses a multi-stage build:
+#     Stage 1 — Python computes real bcrypt hashes and resolves init.sql.
+#     Stage 2 — postgres:16-alpine receives the final SQL via COPY --from.
+#   The resulting image is a self-contained database that initialises itself
+#   on first boot with the full schema and demo data.
 # ─────────────────────────────────────────────────────────────────────────────
   docker-build-scan-push:
     name: "Stage 3 | Docker Build, Scan & Push"
@@ -109,6 +116,9 @@ jobs:
       - name: Build frontend image (local)
         run: docker build -t hasad-frontend:ci ./frontend
 
+      - name: Build database image (local)
+        run: docker build -t hasad-db:ci ./database
+
       - name: Trivy – scan backend image (OS packages, CRITICAL fixable only)
         uses: aquasecurity/trivy-action@master
         with:
@@ -123,6 +133,16 @@ jobs:
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: hasad-frontend:ci
+          format: table
+          exit-code: "1"
+          severity: CRITICAL
+          ignore-unfixed: true
+          vuln-type: os
+
+      - name: Trivy – scan database image (OS packages, CRITICAL fixable only)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: hasad-db:ci
           format: table
           exit-code: "1"
           severity: CRITICAL
@@ -144,3 +164,11 @@ jobs:
           docker tag hasad-frontend:ci ${{ secrets.DOCKERHUB_USERNAME }}/hasad-frontend:latest
           docker push ${{ secrets.DOCKERHUB_USERNAME }}/hasad-frontend:${{ github.sha }}
           docker push ${{ secrets.DOCKERHUB_USERNAME }}/hasad-frontend:latest
+
+      - name: Tag and push database image
+        if: github.event_name == 'push'
+        run: |
+          docker tag hasad-db:ci ${{ secrets.DOCKERHUB_USERNAME }}/hasad-db:${{ github.sha }}
+          docker tag hasad-db:ci ${{ secrets.DOCKERHUB_USERNAME }}/hasad-db:latest
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/hasad-db:${{ github.sha }}
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/hasad-db:latest

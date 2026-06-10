@@ -1,0 +1,123 @@
+# =============================================================================
+# HASAD — Production / Evaluator Compose
+# =============================================================================
+# All three service images are pulled from Docker Hub — no local source needed.
+#
+# Usage:
+#   docker-compose -f docker-compose.prod.yml up
+#
+# On first boot the database container runs init.sql automatically, which:
+#   • Creates the full schema (all tables, indexes, and constraints)
+#   • Inserts two ready-to-use demo accounts
+#
+# The backend then runs `alembic upgrade head`, which is a safe no-op because
+# the alembic_version table inside the DB image already marks the schema as
+# being at head revision 008.
+#
+# Demo credentials (no email setup required):
+#   Farmer  →  demo@hasad.app  /  Demo1234!
+#   Admin   →  admin@hasad.app /  Admin1234!
+#
+# Optional API keys — leave blank to start without these features:
+#   OPENWEATHER_API_KEY  enables live weather data fetching
+#   GROQ_API_KEY         enables the AI farming assistant
+#   SMTP_*               enables email OTP for registration / password reset
+#
+# To pass keys without editing this file, create a .env file in the same
+# directory and define the variables there.  Docker Compose picks it up
+# automatically.  Example .env:
+#
+#   OPENWEATHER_API_KEY=abc123
+#   GROQ_API_KEY=gsk_...
+#   SMTP_HOST=smtp.gmail.com
+#   SMTP_USER=you@gmail.com
+#   SMTP_PASSWORD=xxxx xxxx xxxx xxxx
+# =============================================================================
+
+services:
+
+  # ── Database ─────────────────────────────────────────────────────────────────
+  # Custom image baked with the full schema + demo data.
+  # The POSTGRES_* env vars are still required — they tell the entrypoint which
+  # database / user to create before init.sql is executed.
+  db:
+    image: zeidalsuleiman/hasad-db:latest
+    container_name: hasad-db
+    environment:
+      - POSTGRES_DB=hasad
+      - POSTGRES_USER=hasad
+      - POSTGRES_PASSWORD=hasad_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hasad"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - hasad-network
+
+  # ── Backend ──────────────────────────────────────────────────────────────────
+  backend:
+    image: zeidalsuleiman/hasad-backend:latest
+    container_name: hasad-backend
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # ── Database ─────────────────────────────────────────────────────────────
+      - DATABASE_URL=postgresql+psycopg2://hasad:hasad_password@db:5432/hasad
+
+      # ── Security ─────────────────────────────────────────────────────────────
+      # NOTE: This JWT secret is intentionally public for evaluation purposes.
+      # Replace with a strong random value in any real deployment.
+      - JWT_SECRET=hasad-demo-jwt-secret-for-evaluation-only
+      - JWT_ALGORITHM=HS256
+      - JWT_EXPIRE_MINUTES=1440
+
+      # ── External API keys (optional — features degrade gracefully if unset) ──
+      - OPENWEATHER_API_KEY=${OPENWEATHER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+
+      # ── SMTP / email OTP (optional — demo accounts bypass email verification) ─
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM=noreply@hasad.app
+      - SMTP_TLS=true
+
+      # ── App ──────────────────────────────────────────────────────────────────
+      - APP_NAME=HASAD
+      - APP_VERSION=1.0.0
+      - DEBUG=false
+    networks:
+      - hasad-network
+
+  # ── Frontend ─────────────────────────────────────────────────────────────────
+  frontend:
+    image: zeidalsuleiman/hasad-frontend:latest
+    container_name: hasad-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    environment:
+      # The browser runs on the host and calls port 8000 which Docker forwards
+      # from the backend container.  Do NOT change to the service name "backend"
+      # — that only resolves inside the Docker network, not in the browser.
+      - REACT_APP_API_BASE=http://localhost:8000
+      - CI=false
+    networks:
+      - hasad-network
+    stdin_open: true
+    tty: true
+
+volumes:
+  postgres_data:
+
+networks:
+  hasad-network:
+    driver: bridge
