@@ -1,123 +1,79 @@
-# HASAD Local Development Setup
+# Running HASAD Locally
 
-## Quick Start
+## Prerequisites
 
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd hasad-mvp
-   ```
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running
+- [Git](https://git-scm.com/)
+- An [OpenWeatherMap API key](https://openweathermap.org/api) (free tier)
+- A [Groq API key](https://console.groq.com/) (free tier — for the AI assistant)
+- A Gmail account with an [App Password](https://myaccount.google.com/apppasswords) (for registration emails)
 
-2. **Create environment file**
-   ```bash
-   cp .env.example backend/.env
-   ```
+---
 
-3. **Edit backend/.env and add your API keys**
-   ```bash
-   # Open backend/.env in your editor
-   # Replace the placeholder values with your actual API keys:
+## Steps
 
-   OPENWEATHER_API_KEY=your_actual_openweathermap_key
-   GROQ_API_KEY=your_actual_groq_key
-   ```
+### 1. Clone the repository
 
-## Environment Variables Explained
+```bash
+git clone <repository-url>
+cd hasad-end-to-end
+```
 
-| Variable | Required | Description | Where to Get |
-|----------|----------|-------------|--------------|
-| `OPENWEATHER_API_KEY` | Yes | Weather data API key | [OpenWeatherMap](https://openweathermap.org/api) |
-| `GROQ_API_KEY` | Yes* | AI assistant API key | [Groq Console](https://console.groq.com/) |
-| `DATABASE_URL` | No | Database connection (Docker sets this) | - |
-| `JWT_SECRET` | No | JWT signing secret (Docker sets this) | - |
+### 2. Create the environment file
 
-*Required for AI assistant feature (uses Groq's free tier). Without it, the assistant returns 503.
+```bash
+cp .env.example backend/.env
+```
 
-## Running with Docker
+### 3. Fill in your API keys
 
-### Build and start all services:
+Open `backend/.env` and replace the placeholder values:
+
+```
+OPENWEATHER_API_KEY=your_openweathermap_key
+GROQ_API_KEY=your_groq_key
+SMTP_USER=your-gmail@gmail.com
+SMTP_PASSWORD=your-16-char-app-password
+```
+
+### 4. Start the application
+
 ```bash
 docker-compose up --build
 ```
 
-### Start in detached mode:
-```bash
-docker-compose up -d
-```
+This builds both images, runs database migrations, and starts all services.
 
-### Stop all services:
-```bash
-docker-compose down
-```
-
-### Stop and remove volumes:
-```bash
-docker-compose down -v
-```
+---
 
 ## Access the Application
 
-- **Frontend**: http://localhost:3000
-- **Backend API**: http://localhost:8000
-- **API Documentation**: http://localhost:8000/docs
-- **Database**: localhost:5432 (user: hasad, password: hasad_password)
+| Service | URL |
+|---|---|
+| Frontend | http://localhost:3000 |
+| Backend API | http://localhost:8000 |
+| API Docs (Swagger) | http://localhost:8000/docs |
 
-## Verifying Setup
+---
 
-### 1. Check if backend is running:
+## Stopping the Application
+
 ```bash
-curl http://localhost:8000/health
+# Stop services
+docker-compose down
+
+# Stop and wipe the database
+docker-compose down -v
 ```
-Should return: `{"status":"ok","app":"HASAD"}`
 
-### 2. Check if database is connected:
-Visit http://localhost:8000/docs and try the `/api/v1/auth/register` endpoint
-
-### 3. Test weather API:
-After creating a farm, try fetching weather at `/api/v1/farms/{id}/weather/current`
-
-### 4. Test AI assistant:
-After creating a farm and getting weather, try the assistant at `/api/v1/assistant/chat`
+---
 
 ## Troubleshooting
 
-### "Database connection failed"
-- Ensure PostgreSQL container is healthy
-- Check `docker-compose logs db`
+**Registration email not arriving** — Check that `SMTP_USER` and `SMTP_PASSWORD` are set correctly. Gmail requires an App Password (not your regular password). Generate one at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
 
-### "Weather API not working"
-- Verify `OPENWEATHER_API_KEY` is set correctly in backend/.env
-- Check backend logs for API errors
+**Weather data not loading** — Verify `OPENWEATHER_API_KEY` is valid. New keys can take a few minutes to activate.
 
-### "AI assistant not working"
-- Verify `GROQ_API_KEY` is set correctly in backend/.env
-- Check backend logs for API errors
+**AI assistant returns 503** — Verify `GROQ_API_KEY` is set in `backend/.env`.
 
-### Frontend can't connect to backend
-- Ensure both services are running
-- Check `REACT_APP_API_BASE` environment in docker-compose.yml
-- Try accessing backend API directly at http://localhost:8000
-
-## Development Mode (without Docker)
-
-### Backend:
-```bash
-cd backend
-pip install -r requirements.txt
-# Copy .env.example to .env and add API keys
-uvicorn app.main:app --reload
-```
-
-### Frontend:
-```bash
-cd frontend
-npm install
-npm start
-```
-
-## Notes
-
-- All API keys are loaded from backend/.env
-- The .env file is ignored by git (see .gitignore)
-- Never commit .env file to version control
-- For production, use environment-specific values and secrets management
+**Database errors on startup** — Run `docker-compose down -v` then `docker-compose up --build` to reset the database.
