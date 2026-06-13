@@ -1,6 +1,6 @@
 # HASAD — Smart Agriculture Management Platform
 
-HASAD is an end-to-end smart farming platform built to empower small-scale farmers through data-driven irrigation management, AI-assisted decision-making, and automated crop disease risk detection.
+HASAD is an end-to-end smart farming platform built to empower small-scale farmers through data-driven irrigation management, AI-assisted decision-making, and automated crop disease risk detection
 
 ---
 
